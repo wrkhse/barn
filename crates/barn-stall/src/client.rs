@@ -142,8 +142,10 @@ pub fn from_env(
 }
 
 /// Take the stream and the bytes the handshake reader buffered past the reply line.
+///
 /// Prefer this to `BufReader::into_inner()`, which discards those bytes. The
 /// buffered bytes are bounded by the reader's capacity (8 KiB by default).
+#[must_use]
 pub fn into_parts(reader: BufReader<UnixStream>) -> (UnixStream, Vec<u8>) {
     let buffered = reader.buffer().to_vec();
     (reader.into_inner(), buffered)
