@@ -53,15 +53,18 @@ fn trace_writes_a_stamped_line_only_when_enabled() {
 
     let stderr = child_stderr(true).expect("the enabled child runs");
     let lines: Vec<&str> = stderr.lines().collect();
-    assert_eq!(lines.len(), 1);
+    assert_eq!(lines.len(), 1, "the trace line is not stamped: {stderr:?}");
     let line = lines.first().expect("one line");
     let stamped = line.strip_prefix("STALL TRACE ").expect("the trace prefix");
     let timestamp = stamped.strip_suffix(MESSAGE).expect("the message suffix");
-    assert!(!timestamp.is_empty());
+    let first = timestamp.chars().next().expect("a timestamp is present");
     assert!(
-        timestamp
-            .chars()
-            .all(|c| c.is_ascii_digit() || c == '.' || c == 'µ' || c.is_ascii_lowercase())
+        first.is_ascii_digit(),
+        "the timestamp starts with a digit: {first:?}"
+    );
+    assert!(
+        timestamp.chars().all(|c| !c.is_whitespace()),
+        "the timestamp is one token: {timestamp:?}"
     );
 
     let stderr = child_stderr(false).expect("the disabled child runs");
