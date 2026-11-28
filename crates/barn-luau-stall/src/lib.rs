@@ -24,7 +24,7 @@ use std::path::PathBuf;
 
 use crate::bridge::real_clock;
 use crate::control::{BAD_ARGS, ControlBridge};
-use crate::serve::{ServeError, serve, serve_with_pending, trace};
+use crate::serve::{ServeError, serve_with_pending, trace};
 use barn_luau::{Capabilities, EngineError, Limits, Sandbox};
 use barn_stall::client::{self, ClientError};
 use serde_json::Value;
