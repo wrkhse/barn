@@ -22,7 +22,7 @@ pub mod client;
 pub mod frames;
 pub mod protocol;
 
-pub use client::{ClientError, connect, from_env};
+pub use client::{ClientError, connect, from_env, into_parts};
 pub use frames::{Content, FRAMED_VERSION, Meta, Outcome, Reply, Request, ToolCall};
 pub use protocol::{
     BodyEncoding, DEFAULT_MAX_BODY_BYTES, DENIED_CODE, DRAIN_DEADLINE_MS, Headers, HostStartParams,

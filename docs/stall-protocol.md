@@ -100,7 +100,9 @@ After a bad frame from the host, barn exits 1 without draining.
 - One JSON-RPC 2.0 message per line, each terminated by `\n`. Reading a reply
   must stop at its newline: bytes that arrive after it are the next frame and
   must stay available to the frame reader, not be discarded with the handshake
-  buffer.
+  buffer. The stall-side client exposes `barn_stall::client::into_parts` to
+  unwrap the reader with those bytes. `BufReader::into_inner()` must not be
+  used on a handshake reader because it drops bytes after the reply line.
 - A line is at most 8 MiB in bytes, its terminating newline included,
   `MAX_LINE_BYTES` in `barn-stall`. A longer request line is answered with
   `-32600` and an `id` of `null`, because the line was never parsed, and then the

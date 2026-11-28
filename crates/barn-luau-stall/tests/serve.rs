@@ -901,9 +901,11 @@ async fn a_reply_and_a_hook_frame_in_one_host_write_are_both_served() {
             .expect("the stall connects")
             .expect("the handshake succeeds");
     let (socket, pending) = into_parts(reader);
+    let frame = FRAMES.lines().next().expect("the first fixture frame");
+    assert_eq!(pending, format!("{frame}\n").as_bytes());
     socket.set_nonblocking(true).expect("set nonblocking");
     let stream = tokio::net::UnixStream::from_std(socket).expect("an async stream");
-    let _serve = tokio::spawn(serve_with_pending(stream, pending, sandbox, control_rx));
+    let serve_task = tokio::spawn(serve_with_pending(stream, pending, sandbox, control_rx));
 
     let line = host
         .await
@@ -913,6 +915,7 @@ async fn a_reply_and_a_hook_frame_in_one_host_write_are_both_served() {
         line,
         "{\"type\":\"hook\",\"id\":1,\"outcome\":{\"deny\":{\"reason\":\"push blocked\"}}}\n"
     );
+    serve_task.abort();
 }
 
 #[tokio::test]
@@ -923,6 +926,10 @@ async fn a_split_frame_is_served_from_buffered_bytes_then_the_socket() {
     let state = folder.path().to_string_lossy().into_owned();
     let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind the socket");
     let (release, released) = tokio::sync::oneshot::channel::<()>();
+
+    let frame = FRAMES.lines().next().expect("the first fixture frame");
+    let midpoint = frame.len() / 2;
+    let (first, second) = frame.split_at(midpoint);
 
     // The host writes only the first half of the frame with the reply, then
     // waits until `into_parts` has captured it before writing the second half.
@@ -948,8 +955,6 @@ async fn a_split_frame_is_served_from_buffered_bytes_then_the_socket() {
             "result": { "state": state },
         })
         .to_string();
-        let frame = FRAMES.lines().next().expect("the first fixture frame");
-        let (first, second) = frame.split_at(frame.len() / 2);
         assert_eq!(format!("{first}{second}"), frame);
 
         stream
@@ -975,10 +980,11 @@ async fn a_split_frame_is_served_from_buffered_bytes_then_the_socket() {
             .expect("the stall connects")
             .expect("the handshake succeeds");
     let (socket, pending) = into_parts(reader);
+    assert_eq!(pending, first.as_bytes());
     release.send(()).expect("the host waits for the handshake");
     socket.set_nonblocking(true).expect("set nonblocking");
     let stream = tokio::net::UnixStream::from_std(socket).expect("an async stream");
-    let _serve = tokio::spawn(serve_with_pending(stream, pending, sandbox, control_rx));
+    let serve_task = tokio::spawn(serve_with_pending(stream, pending, sandbox, control_rx));
 
     let line = host
         .await
@@ -988,4 +994,5 @@ async fn a_split_frame_is_served_from_buffered_bytes_then_the_socket() {
         line,
         "{\"type\":\"hook\",\"id\":1,\"outcome\":{\"deny\":{\"reason\":\"push blocked\"}}}\n"
     );
+    serve_task.abort();
 }

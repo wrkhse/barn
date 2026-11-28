@@ -100,6 +100,12 @@ impl std::error::Error for ClientError {
 
 /// Connects to `socket` and completes the `stall.start` handshake.
 ///
+/// # Warning
+///
+/// `BufReader::into_inner()` drops bytes the host sent after the reply
+/// line; `into_parts` is the only correct way to unwrap the handshake
+/// reader.
+///
 /// # Errors
 ///
 /// Returns a [`ClientError`] when the socket cannot be opened, a line cannot
@@ -114,6 +120,12 @@ pub fn connect(
 }
 
 /// Connects to `socket` and runs the handshake with a bounded reply deadline.
+///
+/// # Warning
+///
+/// `BufReader::into_inner()` drops bytes the host sent after the reply
+/// line; `into_parts` is the only correct way to unwrap the handshake
+/// reader.
 fn connect_with_timeout(
     socket: &Path,
     token: &str,
@@ -125,6 +137,12 @@ fn connect_with_timeout(
 }
 
 /// Connects using the `BARN_SOCKET` and `BARN_TOKEN` in the environment.
+///
+/// # Warning
+///
+/// `BufReader::into_inner()` drops bytes the host sent after the reply
+/// line; `into_parts` is the only correct way to unwrap the handshake
+/// reader.
 ///
 /// # Errors
 ///
@@ -143,8 +161,15 @@ pub fn from_env(
 
 /// Take the stream and the bytes the handshake reader buffered past the reply line.
 ///
-/// Prefer this to `BufReader::into_inner()`, which discards those bytes. The
-/// buffered bytes are bounded by the reader's capacity (8 KiB by default).
+/// # Warning
+///
+/// `BufReader::into_inner()` drops bytes the host sent after the reply
+/// line; `into_parts` is the only correct way to unwrap the handshake
+/// reader.
+///
+/// The returned bytes are whatever the reader buffered past the reply line.
+/// `BufReader::new`'s default capacity is 8 KiB, so the buffered bytes are
+/// bounded by that capacity.
 #[must_use]
 pub fn into_parts(reader: BufReader<UnixStream>) -> (UnixStream, Vec<u8>) {
     let buffered = reader.buffer().to_vec();
@@ -152,6 +177,12 @@ pub fn into_parts(reader: BufReader<UnixStream>) -> (UnixStream, Vec<u8>) {
 }
 
 /// Runs the one-line exchange on an already connected stream.
+///
+/// # Warning
+///
+/// `BufReader::into_inner()` drops bytes the host sent after the reply
+/// line; `into_parts` is the only correct way to unwrap the handshake
+/// reader.
 fn handshake(
     mut stream: UnixStream,
     token: &str,
@@ -497,6 +528,22 @@ mod tests {
                 .expect("read after reply"),
             0
         );
+    }
+
+    #[test]
+    fn into_parts_returns_the_exact_buffered_remainder() {
+        let reply =
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"state\":\"/state\"}}\nsecond line\n";
+
+        let (reader, _) =
+            exchange(reply, "secret", BTreeMap::new(), |_| {}).expect("the handshake succeeds");
+
+        let (mut stream, buffered) = into_parts(reader);
+
+        assert_eq!(buffered, b"second line\n".to_vec());
+
+        let mut next = Vec::new();
+        assert_eq!(stream.read_to_end(&mut next).expect("read after reply"), 0);
     }
 
     #[test]

@@ -21,7 +21,7 @@ use tokio::time::timeout;
 use crate::Grant;
 use crate::supervisor::{
     HostDeny, HostEndpoint, RunningStall, StallEvent, StallReceiver, StallSpec, StallWriter,
-    Supervisor, SupervisorError, spawn_stall_reader, stall_control_request,
+    Supervisor, SupervisorError, split_stall_reader, stall_control_request,
 };
 
 /// How long a stall may take to connect back after the endpoint is written.
@@ -667,9 +667,7 @@ async fn start_async(
             .map_err(|_| StartFailure::after(StartError::StallHandshakeTimeout))?
             .map_err(after_supervisor)?,
     };
-    let (read_half, write_half) = stall_stream.into_inner().into_split();
-    let mut stall: StallWriter = write_half;
-    let mut rx = spawn_stall_reader(read_half);
+    let (mut stall, mut rx) = split_stall_reader(stall_stream);
     let mut host = tokio::select! {
         biased;
         _ = terminate.recv() => {
