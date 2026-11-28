@@ -10,6 +10,7 @@ use barn_luau::{Capabilities, Limits, Sandbox};
 use barn_luau_stall::bridge::real_clock;
 use barn_luau_stall::capabilities_for;
 use barn_luau_stall::control::ControlBridge;
+use barn_luau_stall::control::ControlCall;
 use barn_luau_stall::serve::{MAX_IN_FLIGHT, ServeError, serve, serve_with_pending};
 use barn_stall::client::into_parts;
 use barn_stall::connect;
@@ -824,24 +825,33 @@ async fn a_late_control_envelope_with_another_id_is_skipped_and_the_next_hook_is
     assert!(matches!(outcome, Err(ServeError::Closed)));
 }
 
+/// Build the serving sandbox exactly as `peer_with` does: probe the manifest,
+/// then grant the capabilities the plugin declared needs for.
+fn serving_fixture() -> Result<
+    (
+        PluginFolder,
+        Sandbox,
+        tokio::sync::mpsc::UnboundedReceiver<ControlCall>,
+    ),
+    BoxError,
+> {
+    let folder = PluginFolder::new()?;
+    folder.write("plugin.luau", PLUGIN)?;
+    let limits = Limits::new(MEMORY_BYTES, CALL_MS)?;
+    let (bridge, control_rx) = ControlBridge::new();
+    let probe = Sandbox::new(folder.path(), limits, Capabilities::default(), real_clock())?;
+    let manifest = probe.manifest()?;
+    let needs = manifest
+        .get("needs")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "manifest has no needs array"))?;
+    let capabilities = capabilities_for(needs, bridge)?;
+    let sandbox = Sandbox::new(folder.path(), limits, capabilities, real_clock())?;
+    Ok((folder, sandbox, control_rx))
+}
+
 #[tokio::test]
 async fn a_reply_and_a_hook_frame_in_one_host_write_are_both_served() {
-    let folder = PluginFolder::new().expect("a plugin folder");
-    folder
-        .write("plugin.luau", PLUGIN)
-        .expect("write the plugin");
-    let limits = Limits::new(MEMORY_BYTES, CALL_MS).expect("limits");
-    let (bridge, control_rx) = ControlBridge::new();
-
-    // Build the serving sandbox exactly as `peer_with` does: probe the
-    // manifest, then grant the capabilities the plugin declared needs for.
-    let probe = Sandbox::new(folder.path(), limits, Capabilities::default(), real_clock())
-        .expect("the probe sandbox");
-    let manifest = probe.manifest().expect("the manifest");
-    let needs = manifest.get("needs").expect("the needs array");
-    let capabilities = capabilities_for(needs, bridge).expect("capabilities");
-    let sandbox = Sandbox::new(folder.path(), limits, capabilities, real_clock())
-        .expect("the serving sandbox");
+    let (folder, sandbox, control_rx) = serving_fixture().expect("the serving fixture");
 
     let socket_path = folder.path().join("stall.sock");
     let state = folder.path().to_string_lossy().into_owned();
@@ -907,20 +917,7 @@ async fn a_reply_and_a_hook_frame_in_one_host_write_are_both_served() {
 
 #[tokio::test]
 async fn a_split_frame_is_served_from_buffered_bytes_then_the_socket() {
-    let folder = PluginFolder::new().expect("a plugin folder");
-    folder
-        .write("plugin.luau", PLUGIN)
-        .expect("write the plugin");
-    let limits = Limits::new(MEMORY_BYTES, CALL_MS).expect("limits");
-    let (bridge, control_rx) = ControlBridge::new();
-
-    let probe = Sandbox::new(folder.path(), limits, Capabilities::default(), real_clock())
-        .expect("the probe sandbox");
-    let manifest = probe.manifest().expect("the manifest");
-    let needs = manifest.get("needs").expect("the needs array");
-    let capabilities = capabilities_for(needs, bridge).expect("capabilities");
-    let sandbox = Sandbox::new(folder.path(), limits, capabilities, real_clock())
-        .expect("the serving sandbox");
+    let (folder, sandbox, control_rx) = serving_fixture().expect("the serving fixture");
 
     let socket_path = folder.path().join("stall.sock");
     let state = folder.path().to_string_lossy().into_owned();
