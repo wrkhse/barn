@@ -54,16 +54,20 @@ jobs:
           set -euo pipefail
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
           git cat-file -e "${BASE_SHA}^{commit}"
-          if git cat-file -e "$BASE_SHA:.github/scripts/test-review-gate.sh" 2>/dev/null; then
-            git checkout "$BASE_SHA" -- .github/scripts/test-review-gate.sh
-          else
-            git checkout HEAD -- .github/scripts/test-review-gate.sh
-          fi
-          if git cat-file -e "$BASE_SHA:.github/scripts/test-review-gate.sh" 2>/dev/null; then
-            git diff --quiet "$BASE_SHA" -- .github/scripts/test-review-gate.sh || {
+          gated_file=.github/scripts/test-review-gate.sh
+          # Fail closed: only the PR that adds the proof may fall back to HEAD.
+          add_status=$(git diff --name-status "$BASE_SHA" HEAD -- "$gated_file")
+          if git cat-file -e "$BASE_SHA:$gated_file" 2>/dev/null; then
+            git checkout "$BASE_SHA" -- "$gated_file"
+            git diff --quiet "$BASE_SHA" -- "$gated_file" || {
               echo '::error::gate proof does not match the base commit'
               exit 1
             }
+          elif [ "$add_status" = "A"$'\t'"$gated_file" ]; then
+            git cat-file -e "$BASE_SHA:$gated_file" || git checkout HEAD -- "$gated_file"
+          else
+            echo '::error::gate proof absent from base and not added by this PR; refusing HEAD fallback'
+            exit 1
           fi
       - name: Prove review gate step conditions
         shell: bash
