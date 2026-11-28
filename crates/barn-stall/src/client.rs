@@ -141,6 +141,14 @@ pub fn from_env(
     connect(&socket, &token, jobs)
 }
 
+/// Take the stream and the bytes the handshake reader buffered past the reply line.
+/// Prefer this to `BufReader::into_inner()`, which discards those bytes. The
+/// buffered bytes are bounded by the reader's capacity (8 KiB by default).
+pub fn into_parts(reader: BufReader<UnixStream>) -> (UnixStream, Vec<u8>) {
+    let buffered = reader.buffer().to_vec();
+    (reader.into_inner(), buffered)
+}
+
 /// Runs the one-line exchange on an already connected stream.
 fn handshake(
     mut stream: UnixStream,
@@ -164,10 +172,7 @@ fn handshake(
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or(ClientError::Timeout)?;
-    // A one-byte buffer cannot read past the stall.start reply line, so a
-    // frame written right after the reply stays on the socket for serve
-    // instead of being discarded when into_inner() drops the buffer.
-    let mut reader = BufReader::with_capacity(1, stream);
+    let mut reader = BufReader::new(stream);
     let line = read_bounded(&mut reader, deadline)?;
     let result = decode_reply(&line, &json!(START_ID))?;
     set_read_deadline(&reader, None, "clear read")?;

@@ -10,7 +10,8 @@ use barn_luau::{Capabilities, Limits, Sandbox};
 use barn_luau_stall::bridge::real_clock;
 use barn_luau_stall::capabilities_for;
 use barn_luau_stall::control::ControlBridge;
-use barn_luau_stall::serve::{MAX_IN_FLIGHT, ServeError, serve};
+use barn_luau_stall::serve::{MAX_IN_FLIGHT, ServeError, serve, serve_with_pending};
+use barn_stall::client::into_parts;
 use barn_stall::connect;
 use barn_stall::protocol::deny::{
     BAD_FRAME, OVERSIZE_FRAME, OVERSIZE_REPLY, STALL_BUSY, STALL_DRAINING,
@@ -889,10 +890,98 @@ async fn a_reply_and_a_hook_frame_in_one_host_write_are_both_served() {
             .await
             .expect("the stall connects")
             .expect("the handshake succeeds");
-    let socket = reader.into_inner();
+    let (socket, pending) = into_parts(reader);
     socket.set_nonblocking(true).expect("set nonblocking");
     let stream = tokio::net::UnixStream::from_std(socket).expect("an async stream");
-    let _serve = tokio::spawn(serve(stream, sandbox, control_rx));
+    let _serve = tokio::spawn(serve_with_pending(stream, pending, sandbox, control_rx));
+
+    let line = host
+        .await
+        .expect("the host task joins")
+        .expect("a served reply");
+    assert_eq!(
+        line,
+        "{\"type\":\"hook\",\"id\":1,\"outcome\":{\"deny\":{\"reason\":\"push blocked\"}}}\n"
+    );
+}
+
+#[tokio::test]
+async fn a_split_frame_is_served_from_buffered_bytes_then_the_socket() {
+    let folder = PluginFolder::new().expect("a plugin folder");
+    folder
+        .write("plugin.luau", PLUGIN)
+        .expect("write the plugin");
+    let limits = Limits::new(MEMORY_BYTES, CALL_MS).expect("limits");
+    let (bridge, control_rx) = ControlBridge::new();
+
+    let probe = Sandbox::new(folder.path(), limits, Capabilities::default(), real_clock())
+        .expect("the probe sandbox");
+    let manifest = probe.manifest().expect("the manifest");
+    let needs = manifest.get("needs").expect("the needs array");
+    let capabilities = capabilities_for(needs, bridge).expect("capabilities");
+    let sandbox = Sandbox::new(folder.path(), limits, capabilities, real_clock())
+        .expect("the serving sandbox");
+
+    let socket_path = folder.path().join("stall.sock");
+    let state = folder.path().to_string_lossy().into_owned();
+    let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind the socket");
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+
+    // The host writes only the first half of the frame with the reply, then
+    // waits until `into_parts` has captured it before writing the second half.
+    let host = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept the stall");
+        let mut reader = BufReader::new(&mut stream);
+        let mut request = String::new();
+        let _ = reader
+            .read_line(&mut request)
+            .await
+            .expect("read the stall.start request");
+        let request: Value = serde_json::from_str(&request).map_err(io::Error::other)?;
+        assert_eq!(
+            request["method"],
+            json!("stall.start"),
+            "not a start request"
+        );
+        let stream = reader.into_inner();
+
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "state": state },
+        })
+        .to_string();
+        let frame = FRAMES.lines().next().expect("the first fixture frame");
+        let (first, second) = frame.split_at(frame.len() / 2);
+        assert_eq!(format!("{first}{second}"), frame);
+
+        stream
+            .write_all(format!("{reply}\n{first}").as_bytes())
+            .await?;
+        released
+            .await
+            .expect("the host is released after the handshake");
+        stream.write_all(format!("{second}\n").as_bytes()).await?;
+
+        let mut reply_reader = BufReader::new(stream);
+        let mut line = String::new();
+        let _ = tokio::time::timeout(WAIT, reply_reader.read_line(&mut line))
+            .await
+            .map_err(|_| io::Error::other("timed out waiting for the served reply"))??;
+        Ok::<String, io::Error>(line)
+    });
+
+    let stall_socket = socket_path.clone();
+    let (reader, _) =
+        tokio::task::spawn_blocking(move || connect(&stall_socket, "token", BTreeMap::new()))
+            .await
+            .expect("the stall connects")
+            .expect("the handshake succeeds");
+    let (socket, pending) = into_parts(reader);
+    release.send(()).expect("the host waits for the handshake");
+    socket.set_nonblocking(true).expect("set nonblocking");
+    let stream = tokio::net::UnixStream::from_std(socket).expect("an async stream");
+    let _serve = tokio::spawn(serve_with_pending(stream, pending, sandbox, control_rx));
 
     let line = host
         .await
