@@ -1,6 +1,7 @@
 //! Fake-peer lifecycle tests: a stall answers over a socket pair, with no barn
 //! process, no real listener and no spawned binary.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +11,7 @@ use barn_luau_stall::bridge::real_clock;
 use barn_luau_stall::capabilities_for;
 use barn_luau_stall::control::ControlBridge;
 use barn_luau_stall::serve::{MAX_IN_FLIGHT, ServeError, serve};
+use barn_stall::connect;
 use barn_stall::protocol::deny::{
     BAD_FRAME, OVERSIZE_FRAME, OVERSIZE_REPLY, STALL_BUSY, STALL_DRAINING,
 };
@@ -819,4 +821,85 @@ async fn a_late_control_envelope_with_another_id_is_skipped_and_the_next_hook_is
     drop(peer.wire);
     let outcome = finish(peer.task).await.expect("serve stops");
     assert!(matches!(outcome, Err(ServeError::Closed)));
+}
+
+#[tokio::test]
+async fn a_reply_and_a_hook_frame_in_one_host_write_are_both_served() {
+    let folder = PluginFolder::new().expect("a plugin folder");
+    folder
+        .write("plugin.luau", PLUGIN)
+        .expect("write the plugin");
+    let limits = Limits::new(MEMORY_BYTES, CALL_MS).expect("limits");
+    let (bridge, control_rx) = ControlBridge::new();
+
+    // Build the serving sandbox exactly as `peer_with` does: probe the
+    // manifest, then grant the capabilities the plugin declared needs for.
+    let probe = Sandbox::new(folder.path(), limits, Capabilities::default(), real_clock())
+        .expect("the probe sandbox");
+    let manifest = probe.manifest().expect("the manifest");
+    let needs = manifest.get("needs").expect("the needs array");
+    let capabilities = capabilities_for(needs, bridge).expect("capabilities");
+    let sandbox = Sandbox::new(folder.path(), limits, capabilities, real_clock())
+        .expect("the serving sandbox");
+
+    let socket_path = folder.path().join("stall.sock");
+    let state = folder.path().to_string_lossy().into_owned();
+    let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind the socket");
+
+    // The host answers `stall.start` and writes a hook frame in the same
+    // write, so the frame is already in the kernel buffer when `connect` reads
+    // the reply through its BufReader.
+    let host = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept the stall");
+        let mut reader = BufReader::new(&mut stream);
+        let mut request = String::new();
+        let _ = reader
+            .read_line(&mut request)
+            .await
+            .expect("read the stall.start request");
+        let request: Value = serde_json::from_str(&request).map_err(io::Error::other)?;
+        assert_eq!(
+            request["method"],
+            json!("stall.start"),
+            "not a start request"
+        );
+        let mut stream = reader.into_inner();
+
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "state": state },
+        })
+        .to_string();
+        let frame = FRAMES.lines().next().expect("the first fixture frame");
+        let both = format!("{reply}\n{frame}\n");
+        stream.write_all(both.as_bytes()).await?;
+
+        let mut reply_reader = BufReader::new(stream);
+        let mut line = String::new();
+        let _ = tokio::time::timeout(WAIT, reply_reader.read_line(&mut line))
+            .await
+            .map_err(|_| io::Error::other("timed out waiting for the served reply"))??;
+        Ok::<String, io::Error>(line)
+    });
+
+    let stall_socket = socket_path.clone();
+    let (reader, _) =
+        tokio::task::spawn_blocking(move || connect(&stall_socket, "token", BTreeMap::new()))
+            .await
+            .expect("the stall connects")
+            .expect("the handshake succeeds");
+    let socket = reader.into_inner();
+    socket.set_nonblocking(true).expect("set nonblocking");
+    let stream = tokio::net::UnixStream::from_std(socket).expect("an async stream");
+    let _serve = tokio::spawn(serve(stream, sandbox, control_rx));
+
+    let line = host
+        .await
+        .expect("the host task joins")
+        .expect("a served reply");
+    assert_eq!(
+        line,
+        "{\"type\":\"hook\",\"id\":1,\"outcome\":{\"deny\":{\"reason\":\"push blocked\"}}}\n"
+    );
 }
