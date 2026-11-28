@@ -30,9 +30,14 @@ use tokio::time::{Duration, Instant, sleep_until, timeout, timeout_at};
 use crate::bridge::handle_request;
 use crate::control::{self, ControlCall};
 
+/// Whether `BARN_TEST_TRACE` is set; it only enables stderr diagnostics.
+fn trace_enabled() -> bool {
+    std::env::var_os("BARN_TEST_TRACE").is_some()
+}
+
 /// Emit a timestamped diagnostic line when `BARN_TEST_TRACE` is set.
 pub fn trace(message: impl FnOnce() -> String) {
-    if std::env::var_os("BARN_TEST_TRACE").is_some() {
+    if trace_enabled() {
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         let start = START.get_or_init(std::time::Instant::now);
         eprintln!("STALL TRACE {:?} {}", start.elapsed(), message());

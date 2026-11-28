@@ -6,9 +6,7 @@ test_tool = "nextest"
 all_features = true
 
 # unreachable fallback in unwrap_or(u64::MAX - 1): try_from input is clamped to u64::MAX - 1 (supervisor-approved barn#72, 11-28)
-# Match by mutant name with the line free, so a line move cannot drop the approval; column 80 keeps the col-54 mutant on the same line tested.
-# trace is diagnostic-only (stderr behind BARN_TEST_TRACE; nothing reads STALL TRACE); equivalent, supervisor-approved 2026-11-29
+# Only column 80 distinguishes this from the caught col-54 'replace - with /' mutant with the same description; the line is free so a move cannot drop the approval.
 exclude_re = [
   "^crates/barn-luau/src/sandbox/deadline\\.rs:[0-9]+:80: replace - with / in Deadline::begin_us$",
-  "^crates/barn-luau-stall/src/serve\\.rs:[0-9]+:[0-9]+: replace trace with \\(\\)$",
 ]

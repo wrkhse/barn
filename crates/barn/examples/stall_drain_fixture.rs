@@ -37,7 +37,7 @@ const fn is_actionable_frame(line: &[u8]) -> bool {
 
 /// A reply fails if the write or the flush fails.
 const fn reply_write_failed(write: &std::io::Result<()>, flush: &std::io::Result<()>) -> bool {
-    matches!(write, Err(_)) || matches!(flush, Err(_))
+    write.is_err() || flush.is_err()
 }
 
 fn main() -> ExitCode {
