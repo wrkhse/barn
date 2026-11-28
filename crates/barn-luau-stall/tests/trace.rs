@@ -56,7 +56,9 @@ fn trace_writes_a_stamped_line_only_when_enabled() {
     assert_eq!(lines.len(), 1, "the trace line is not stamped: {stderr:?}");
     let line = lines.first().expect("one line");
     let stamped = line.strip_prefix("STALL TRACE ").expect("the trace prefix");
-    let timestamp = stamped.strip_suffix(MESSAGE).expect("the message suffix");
+    let timestamp = stamped
+        .strip_suffix(" probe marker")
+        .expect("the message and its separator");
     let first = timestamp.chars().next().expect("a timestamp is present");
     assert!(
         first.is_ascii_digit(),
