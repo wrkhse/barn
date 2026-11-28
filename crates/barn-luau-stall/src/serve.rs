@@ -7,7 +7,8 @@
 //! name in [`ServeError`]. Calls are bounded: a request past the cap gets a
 //! named busy deny instead of a worker. Control calls made by a plugin arrive
 //! on a separate channel, get one framed request written to the peer, and are
-//! answered by the next matching control or error line.
+//! answered by the next matching control or error line. Bytes a handshake read
+//! past its reply are served before socket bytes, so no frame is lost.
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Formatter};
@@ -162,9 +163,24 @@ enum Event {
 pub async fn serve(
     stream: UnixStream,
     sandbox: Sandbox,
+    control_rx: mpsc::UnboundedReceiver<ControlCall>,
+) -> Result<(), ServeError> {
+    serve_with_pending(stream, Vec::new(), sandbox, control_rx).await
+}
+
+/// Serve frames after handing the handshake's buffered bytes to the reader first.
+///
+/// # Errors
+///
+/// The same named failures as [`serve`].
+pub async fn serve_with_pending(
+    stream: UnixStream,
+    pending: Vec<u8>,
+    sandbox: Sandbox,
     mut control_rx: mpsc::UnboundedReceiver<ControlCall>,
 ) -> Result<(), ServeError> {
     let (reader, mut writer) = stream.into_split();
+    let reader = std::io::Cursor::new(pending).chain(reader);
     let mut reader = BufReader::new(reader);
     let sandbox = Arc::new(sandbox);
     let mut calls = JoinSet::new();

@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
@@ -224,7 +224,10 @@ pub type StallWriter = OwnedWriteHalf;
 /// `Oversize` are terminal: the task stops after sending one, or as soon as
 /// the receiver is gone.
 #[must_use]
-pub fn spawn_stall_reader(stream: OwnedReadHalf) -> StallReceiver {
+pub fn spawn_stall_reader<R>(stream: R) -> StallReceiver
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
     let (tx, rx) = mpsc::channel(2);
     trace_stall_event(|| "channel created cap=2".to_owned());
     tokio::spawn(async move {
@@ -253,6 +256,18 @@ pub fn spawn_stall_reader(stream: OwnedReadHalf) -> StallReceiver {
     });
 
     StallReceiver { rx }
+}
+
+/// Splits a handshake reader, keeping bytes the peer sent after the reply line.
+///
+/// Buffered bytes are chained ahead of the socket so the reader task sees
+/// them before anything written later.
+#[must_use]
+pub fn split_stall_reader(stream: BufReader<UnixStream>) -> (StallWriter, StallReceiver) {
+    let pending = stream.buffer().to_vec();
+    let (read_half, write_half) = stream.into_inner().into_split();
+    let reader = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(pending), read_half);
+    (write_half, spawn_stall_reader(reader))
 }
 
 /// Starts stalls with the named `barn-exec` helper under a trusted state root.
@@ -2379,6 +2394,33 @@ mod tests {
     use std::task::{Context, Poll};
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_buffered_second_line_survives_the_read_half_split() {
+        let (mut stall, barn) = tokio::net::UnixStream::pair().expect("socket pair");
+
+        stall
+            .write_all(b"first line\nsecond line\n")
+            .await
+            .expect("stall writes both lines at once");
+        drop(stall);
+
+        let mut reader = tokio::io::BufReader::new(barn);
+        let mut first = String::new();
+        reader
+            .read_line(&mut first)
+            .await
+            .expect("read the first line");
+        assert_eq!(first, "first line\n");
+
+        let (_write_half, mut rx) = split_stall_reader(reader);
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("event within the deadline")
+            .expect("reader task is alive");
+        assert_eq!(event, StallEvent::Line(b"second line\n".to_vec()));
+    }
 
     const START: &[u8] = concat!(
         r#"{"jsonrpc":"2.0","id":1,"method":"stall.start","#,

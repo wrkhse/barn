@@ -21,7 +21,7 @@ use tokio::time::timeout;
 use crate::Grant;
 use crate::supervisor::{
     HostDeny, HostEndpoint, RunningStall, StallEvent, StallReceiver, StallSpec, StallWriter,
-    Supervisor, SupervisorError, spawn_stall_reader, stall_control_request,
+    Supervisor, SupervisorError, split_stall_reader, stall_control_request,
 };
 
 /// How long a stall may take to connect back after the endpoint is written.
@@ -667,9 +667,7 @@ async fn start_async(
             .map_err(|_| StartFailure::after(StartError::StallHandshakeTimeout))?
             .map_err(after_supervisor)?,
     };
-    let (read_half, write_half) = stall_stream.into_inner().into_split();
-    let mut stall: StallWriter = write_half;
-    let mut rx = spawn_stall_reader(read_half);
+    let (mut stall, mut rx) = split_stall_reader(stall_stream);
     let mut host = tokio::select! {
         biased;
         _ = terminate.recv() => {
@@ -894,9 +892,10 @@ mod tests {
         StallWriter, StallsCommand, StartError, StartFailure, Supervisor, SupervisorError,
         drain_reply, drain_stall, endpoint_line, error_line, helper_from, idle_event_failure,
         is_drain_reply, locked_run_dir, opened_run_dir, parked_event_failure, prepare_launch,
-        report_failure, runtime_from, spawn_stall_reader, stall_died, stall_spec, start,
-        start_async, state_dir, state_dir_from, write_endpoint, write_endpoint_to, write_line,
+        report_failure, runtime_from, stall_died, stall_spec, start, start_async, state_dir,
+        state_dir_from, write_endpoint, write_endpoint_to, write_line,
     };
+    use crate::supervisor::spawn_stall_reader;
 
     /// A sink that writes a prefix, then fails, to model a broken stdout.
     #[derive(Debug)]

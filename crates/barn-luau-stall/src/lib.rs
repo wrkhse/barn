@@ -24,7 +24,7 @@ use std::path::PathBuf;
 
 use crate::bridge::real_clock;
 use crate::control::{BAD_ARGS, ControlBridge};
-use crate::serve::{ServeError, serve, trace};
+use crate::serve::{ServeError, serve_with_pending, trace};
 use barn_luau::{Capabilities, EngineError, Limits, Sandbox};
 use barn_stall::client::{self, ClientError};
 use serde_json::Value;
@@ -173,7 +173,7 @@ pub async fn run() -> Result<(), MainError> {
     // this map declares the jobs the stall runs, and there are none yet.
     let declared_jobs = BTreeMap::new();
     let (stream, _) = client::from_env(declared_jobs).map_err(MainError::Client)?;
-    let socket = stream.into_inner();
+    let (socket, pending) = client::into_parts(stream);
     socket.set_nonblocking(true).map_err(MainError::Socket)?;
     let stream = tokio::net::UnixStream::from_std(socket).map_err(MainError::Socket)?;
 
@@ -192,7 +192,7 @@ pub async fn run() -> Result<(), MainError> {
 
     trace(|| "reader ready".to_owned());
 
-    serve(stream, sandbox, control_rx)
+    serve_with_pending(stream, pending, sandbox, control_rx)
         .await
         .map_err(MainError::Serve)
 }

@@ -14,7 +14,7 @@ use barn::Grant;
 use barn::supervisor::{HealthCheck, HealthDecision, HealthTracker};
 use barn::supervisor::{HostDeny, HostEndpoint, RunningStall};
 use barn::supervisor::{RestartDecision, RestartOutcome, RestartPolicy};
-use barn::supervisor::{StallSpec, Supervisor, SupervisorError, spawn_stall_reader};
+use barn::supervisor::{StallSpec, Supervisor, SupervisorError, split_stall_reader};
 use barn::supervisor::{broker_stall_control, stall_control_reply, stall_control_request};
 use barn_stall::Job;
 use barn_stall::protocol::{deny, method};
@@ -781,8 +781,7 @@ async fn a_framed_request_is_forwarded_and_its_exact_reply_returned() {
     );
 
     writeln!(client.get_mut(), "{HOST_REQUEST}").expect("framed request");
-    let (read_half, mut writer) = connection.into_inner().into_split();
-    let mut rx = spawn_stall_reader(read_half);
+    let (mut writer, mut rx) = split_stall_reader(connection);
     stall
         .serve_host(&mut server, &mut writer, &mut rx)
         .await
