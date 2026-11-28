@@ -97,7 +97,10 @@ After a bad frame from the host, barn exits 1 without draining.
   A `stall.start` at or after that deadline is refused as `TokenExpired`: barn
   drops the token unspent and closes the connection without a reply, so only a
   restart issues a new one.
-- One JSON-RPC 2.0 message per line, each terminated by `\n`.
+- One JSON-RPC 2.0 message per line, each terminated by `\n`. Reading a reply
+  must stop at its newline: bytes that arrive after it are the next frame and
+  must stay available to the frame reader, not be discarded with the handshake
+  buffer.
 - A line is at most 8 MiB in bytes, its terminating newline included,
   `MAX_LINE_BYTES` in `barn-stall`. A longer request line is answered with
   `-32600` and an `id` of `null`, because the line was never parsed, and then the

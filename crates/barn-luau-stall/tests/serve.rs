@@ -863,7 +863,7 @@ async fn a_reply_and_a_hook_frame_in_one_host_write_are_both_served() {
             json!("stall.start"),
             "not a start request"
         );
-        let mut stream = reader.into_inner();
+        let stream = reader.into_inner();
 
         let reply = json!({
             "jsonrpc": "2.0",

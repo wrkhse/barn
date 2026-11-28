@@ -164,7 +164,10 @@ fn handshake(
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or(ClientError::Timeout)?;
-    let mut reader = BufReader::new(stream);
+    // A one-byte buffer cannot read past the stall.start reply line, so a
+    // frame written right after the reply stays on the socket for serve
+    // instead of being discarded when into_inner() drops the buffer.
+    let mut reader = BufReader::with_capacity(1, stream);
     let line = read_bounded(&mut reader, deadline)?;
     let result = decode_reply(&line, &json!(START_ID))?;
     set_read_deadline(&reader, None, "clear read")?;
