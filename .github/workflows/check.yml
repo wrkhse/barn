@@ -41,6 +41,33 @@ jobs:
           channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
       - run: cargo fmt --all -- --check
+      # A PR must not supply both the gate conditions and the proof that
+      # checks them. Pin the proof to the base tree on pull requests; a
+      # bounded fetch works with persist-credentials: false on this public
+      # repo. On the introducing PR the script is new, so fall back to HEAD.
+      - name: Pin gate proof to base commit
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git cat-file -e "${BASE_SHA}^{commit}"
+          if git cat-file -e "$BASE_SHA:.github/scripts/test-review-gate.sh" 2>/dev/null; then
+            git checkout "$BASE_SHA" -- .github/scripts/test-review-gate.sh
+          else
+            git checkout HEAD -- .github/scripts/test-review-gate.sh
+          fi
+          if git cat-file -e "$BASE_SHA:.github/scripts/test-review-gate.sh" 2>/dev/null; then
+            git diff --quiet "$BASE_SHA" -- .github/scripts/test-review-gate.sh || {
+              echo '::error::gate proof does not match the base commit'
+              exit 1
+            }
+          fi
+      - name: Prove review gate step conditions
+        shell: bash
+        run: bash .github/scripts/test-review-gate.sh
 
   clippy:
     needs: [fmt]
