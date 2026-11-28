@@ -30,6 +30,16 @@ const MAX_FRAMES: usize = 1024;
 /// Bound how long one frame read waits for bytes from barn.
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// A frame is actionable only when it is newline-terminated and within the cap.
+const fn is_actionable_frame(line: &[u8]) -> bool {
+    matches!(line.last(), Some(&b'\n')) && line.len() <= MAX_LINE_BYTES
+}
+
+/// A reply fails if the write or the flush fails.
+const fn reply_write_failed(write: &std::io::Result<()>, flush: &std::io::Result<()>) -> bool {
+    matches!(write, Err(_)) || matches!(flush, Err(_))
+}
+
 fn main() -> ExitCode {
     let Some(folder) = env::args_os().nth(1) else {
         eprintln!("usage: stall_drain_fixture <plugin-folder>");
@@ -67,7 +77,7 @@ fn main() -> ExitCode {
         }
 
         // An unterminated or oversize line is not a frame this fixture acts on.
-        if line.last() != Some(&b'\n') || line.len() > MAX_LINE_BYTES {
+        if !is_actionable_frame(&line) {
             return ExitCode::SUCCESS;
         }
 
@@ -82,7 +92,9 @@ fn main() -> ExitCode {
         }
 
         let peer = reader.get_mut();
-        if peer.write_all(DRAIN_REPLY).is_err() || peer.flush().is_err() {
+        // UnixStream::flush is a no-op, so evaluating it even after a failed
+        // write is equivalent to the old short-circuit form.
+        if reply_write_failed(&peer.write_all(DRAIN_REPLY), &peer.flush()) {
             eprintln!("could not write the drain reply");
             return ExitCode::FAILURE;
         }
@@ -91,4 +103,62 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_drain_request_frame_is_actionable() {
+        assert!(is_actionable_frame(DRAIN_REQUEST));
+    }
+
+    #[test]
+    fn newline_terminated_line_at_the_cap_is_actionable() {
+        let mut line = vec![b'x'; MAX_LINE_BYTES];
+        *line.last_mut().expect("the line has bytes") = b'\n';
+        assert!(is_actionable_frame(&line));
+    }
+
+    #[test]
+    fn newline_terminated_line_over_the_cap_is_not_actionable() {
+        let mut line = vec![b'x'; MAX_LINE_BYTES.saturating_add(1)];
+        *line.last_mut().expect("the line has bytes") = b'\n';
+        assert!(!is_actionable_frame(&line));
+    }
+
+    #[test]
+    fn unterminated_line_within_the_cap_is_not_actionable() {
+        let line = vec![b'x'; MAX_LINE_BYTES];
+        assert!(!is_actionable_frame(&line));
+    }
+
+    #[test]
+    fn reply_write_failed_when_write_fails_and_flush_succeeds() {
+        let write = Err(std::io::Error::other("closed"));
+        let flush = Ok(());
+        assert!(reply_write_failed(&write, &flush));
+    }
+
+    #[test]
+    fn reply_write_failed_when_write_succeeds_and_flush_fails() {
+        let write = Ok(());
+        let flush = Err(std::io::Error::other("closed"));
+        assert!(reply_write_failed(&write, &flush));
+    }
+
+    #[test]
+    fn reply_write_failed_when_both_write_and_flush_fail() {
+        let write = Err(std::io::Error::other("closed"));
+        let flush = Err(std::io::Error::other("closed"));
+        assert!(reply_write_failed(&write, &flush));
+    }
+
+    #[test]
+    fn reply_write_failed_is_false_when_both_succeed() {
+        let write = Ok(());
+        let flush = Ok(());
+        assert!(!reply_write_failed(&write, &flush));
+    }
 }
