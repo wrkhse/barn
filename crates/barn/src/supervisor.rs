@@ -266,10 +266,8 @@ where
 pub fn split_stall_reader(stream: BufReader<UnixStream>) -> (StallWriter, StallReceiver) {
     let pending = stream.buffer().to_vec();
     let (read_half, write_half) = stream.into_inner().into_split();
-    (
-        write_half,
-        spawn_stall_reader(std::io::Cursor::new(pending).chain(read_half)),
-    )
+    let reader = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(pending), read_half);
+    (write_half, spawn_stall_reader(reader))
 }
 
 /// Starts stalls with the named `barn-exec` helper under a trusted state root.

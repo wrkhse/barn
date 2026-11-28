@@ -892,9 +892,10 @@ mod tests {
         StallWriter, StallsCommand, StartError, StartFailure, Supervisor, SupervisorError,
         drain_reply, drain_stall, endpoint_line, error_line, helper_from, idle_event_failure,
         is_drain_reply, locked_run_dir, opened_run_dir, parked_event_failure, prepare_launch,
-        report_failure, runtime_from, spawn_stall_reader, stall_died, stall_spec, start,
-        start_async, state_dir, state_dir_from, write_endpoint, write_endpoint_to, write_line,
+        report_failure, runtime_from, stall_died, stall_spec, start, start_async, state_dir,
+        state_dir_from, write_endpoint, write_endpoint_to, write_line,
     };
+    use crate::supervisor::spawn_stall_reader;
 
     /// A sink that writes a prefix, then fails, to model a broken stdout.
     #[derive(Debug)]
