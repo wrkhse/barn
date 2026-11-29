@@ -218,7 +218,10 @@ if [ "$docs_only" = true ]; then
     md_paths=$(printf '%s' "$api_files" | jq -rs '
       [ .[].[]? | ((.filename? // empty), (.previous_filename? // empty))
         | select(type == "string" and test("\\.md$"; "i")) ] | unique | .[]' 2> /dev/null || true)
-    mapfile -t roots < <(jq -r '.include_roots[]?' "$config" 2> /dev/null)
+    roots=()
+    while IFS= read -r root || [ -n "$root" ]; do
+      roots+=("$root")
+    done < <(jq -r '.include_roots[]?' "$config" 2> /dev/null)
     [ "${#roots[@]}" -gt 0 ] || roots=(.)
     # Flatten each Rust file so a path split across lines still matches, and
     # parse every include separately. A truncated or unparseable scan fails closed.

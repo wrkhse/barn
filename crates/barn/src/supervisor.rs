@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
@@ -54,8 +54,14 @@ const TOKEN_BYTES: usize = 32;
 const TOKEN_TTL: Duration = Duration::from_secs(TOKEN_TTL_SECS);
 const PRIVATE_DIR: u32 = 0o700;
 const PRIVATE_FILE: u32 = 0o600;
-const SOCKET_FILE: &str = "proto.sock";
+pub(crate) const SOCKET_FILE: &str = "proto.sock";
 const HOST_SOCKET_FILE: &str = "host.sock";
+/// Usable `sun_path` bytes, excluding the terminating NUL. Linux has 108.
+#[cfg(target_os = "linux")]
+pub(crate) const SOCKET_PATH_MAX: usize = 107;
+/// macOS and the BSDs have 104; other Unixes get the conservative 103.
+#[cfg(not(target_os = "linux"))]
+pub(crate) const SOCKET_PATH_MAX: usize = 103;
 const POLICY_FILE: &str = "policy.json";
 /// The shell shim; a grant that lets a stall execute it gets `SHELL_GRANTS`.
 const SHELL_SHIM: &str = "/bin/sh";
@@ -224,7 +230,10 @@ pub type StallWriter = OwnedWriteHalf;
 /// `Oversize` are terminal: the task stops after sending one, or as soon as
 /// the receiver is gone.
 #[must_use]
-pub fn spawn_stall_reader(stream: OwnedReadHalf) -> StallReceiver {
+pub fn spawn_stall_reader<R>(stream: R) -> StallReceiver
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
     let (tx, rx) = mpsc::channel(2);
     trace_stall_event(|| "channel created cap=2".to_owned());
     tokio::spawn(async move {
@@ -253,6 +262,18 @@ pub fn spawn_stall_reader(stream: OwnedReadHalf) -> StallReceiver {
     });
 
     StallReceiver { rx }
+}
+
+/// Splits a handshake reader, keeping bytes the peer sent after the reply line.
+///
+/// Buffered bytes are chained ahead of the socket so the reader task sees
+/// them before anything written later.
+#[must_use]
+pub fn split_stall_reader(stream: BufReader<UnixStream>) -> (StallWriter, StallReceiver) {
+    let pending = stream.buffer().to_vec();
+    let (read_half, write_half) = stream.into_inner().into_split();
+    let reader = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(pending), read_half);
+    (write_half, spawn_stall_reader(reader))
 }
 
 /// Starts stalls with the named `barn-exec` helper under a trusted state root.
@@ -492,6 +513,16 @@ pub enum SupervisorError {
         operation: &'static str,
         /// The underlying system error.
         source: io::Error,
+    },
+    /// A socket path cannot exceed the platform's `sun_path` capacity.
+    #[error("socket path is {len} bytes, over the {max}-byte limit: {}", path.display())]
+    SocketPathTooLong {
+        /// The path that exceeds the limit.
+        path: PathBuf,
+        /// The path's length in bytes.
+        len: usize,
+        /// The platform's `sun_path` byte limit.
+        max: usize,
     },
     /// A process starts without an observable PID.
     #[error("spawned stall has no PID")]
@@ -2086,6 +2117,7 @@ fn prepare(state_dir: &Path, spec: &StallSpec) -> Result<Prepared> {
     let caps = allow_shell(caps, shell)?;
 
     let socket = run_dir.path(SOCKET_FILE);
+    check_socket_path(&socket)?;
     let listener = io_at("binding stall socket", StdUnixListener::bind(&socket))?;
     io_at(
         "setting stall socket nonblocking",
@@ -2095,6 +2127,7 @@ fn prepare(state_dir: &Path, spec: &StallSpec) -> Result<Prepared> {
     let uid = io_at("reading stall socket owner", fs::metadata(&socket))?.uid();
 
     let host_socket = run_dir.path(HOST_SOCKET_FILE);
+    check_socket_path(&host_socket)?;
     let host_listener = io_at("binding host socket", StdUnixListener::bind(&host_socket))?;
     io_at(
         "setting host socket nonblocking",
@@ -2191,6 +2224,12 @@ fn case_variant(dir: &Path, name: &str) -> Result<bool> {
 }
 
 fn run_paths(state_dir: &Path, name: &str) -> Result<(RunDir, String)> {
+    let resolved = state_dir
+        .canonicalize()
+        .unwrap_or_else(|_| state_dir.to_path_buf());
+    let socket = resolved.join("run").join(name).join(SOCKET_FILE);
+    check_socket_path(&socket)?;
+
     io_at(
         "creating barn state root",
         DirBuilder::new()
@@ -2372,6 +2411,19 @@ fn io_at<T>(operation: &'static str, result: io::Result<T>) -> Result<T> {
     result.map_err(|source| SupervisorError::Io { operation, source })
 }
 
+/// Checks a socket path before bind so the error names the path and byte count.
+pub(crate) fn check_socket_path(path: &Path) -> Result<()> {
+    let len = path.as_os_str().len();
+    if len > SOCKET_PATH_MAX {
+        return Err(SupervisorError::SocketPathTooLong {
+            path: path.to_path_buf(),
+            len,
+            max: SOCKET_PATH_MAX,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::FileTypeExt as _;
@@ -2379,6 +2431,34 @@ mod tests {
     use std::task::{Context, Poll};
 
     use super::*;
+    use barn_test_support::ScratchRoot;
+
+    #[tokio::test]
+    async fn a_buffered_second_line_survives_the_read_half_split() {
+        let (mut stall, barn) = tokio::net::UnixStream::pair().expect("socket pair");
+
+        stall
+            .write_all(b"first line\nsecond line\n")
+            .await
+            .expect("stall writes both lines at once");
+        drop(stall);
+
+        let mut reader = tokio::io::BufReader::new(barn);
+        let mut first = String::new();
+        reader
+            .read_line(&mut first)
+            .await
+            .expect("read the first line");
+        assert_eq!(first, "first line\n");
+
+        let (_write_half, mut rx) = split_stall_reader(reader);
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("event within the deadline")
+            .expect("reader task is alive");
+        assert_eq!(event, StallEvent::Line(b"second line\n".to_vec()));
+    }
 
     const START: &[u8] = concat!(
         r#"{"jsonrpc":"2.0","id":1,"method":"stall.start","#,
@@ -2947,7 +3027,7 @@ mod tests {
         for token in [Some(issued(past)), None] {
             let fixture = PrepareFixture::new();
             let socket = fixture.0.join(HOST_SOCKET_FILE);
-            let mut transport = test_host_transport(&fixture.0, token);
+            let mut transport = test_host_transport(fixture.0.path(), token);
             let daemon = std::process::id();
             let mut peer = UnixStream::connect(&socket).await.expect("host connects");
             peer.write_all(&host_start(daemon, "secret"))
@@ -2977,7 +3057,7 @@ mod tests {
         let deadline = Instant::now()
             .checked_add(TOKEN_TTL)
             .expect("the token deadline fits");
-        let mut transport = test_host_transport(&fixture.0, Some(issued(deadline)));
+        let mut transport = test_host_transport(fixture.0.path(), Some(issued(deadline)));
         let daemon = std::process::id();
         let mut peer = BufReader::new(UnixStream::connect(&socket).await.expect("host connects"));
         peer.write_all(&host_start(daemon, "secret"))
@@ -3050,7 +3130,7 @@ mod tests {
             .checked_add(Duration::from_millis(200))
             .expect("the near deadline fits");
         let socket = fixture.0.join(HOST_SOCKET_FILE);
-        let mut transport = test_host_transport(&fixture.0, Some(issued(soon)));
+        let mut transport = test_host_transport(fixture.0.path(), Some(issued(soon)));
         let daemon = std::process::id();
         let mut peer = UnixStream::connect(&socket).await.expect("host connects");
 
@@ -3083,7 +3163,7 @@ mod tests {
             .checked_add(TOKEN_TTL)
             .expect("the token deadline fits");
         let socket = fixture.0.join(HOST_SOCKET_FILE);
-        let mut transport = test_host_transport(&fixture.0, Some(issued(deadline)));
+        let mut transport = test_host_transport(fixture.0.path(), Some(issued(deadline)));
         let daemon = std::process::id();
         let mut peer = UnixStream::connect(&socket).await.expect("host connects");
 
@@ -3108,7 +3188,7 @@ mod tests {
     async fn a_spent_host_that_sends_no_line_is_denied_without_hanging() {
         let fixture = PrepareFixture::new();
         let socket = fixture.0.join(HOST_SOCKET_FILE);
-        let mut transport = test_host_transport(&fixture.0, None);
+        let mut transport = test_host_transport(fixture.0.path(), None);
         let daemon = std::process::id();
         let mut peer = UnixStream::connect(&socket).await.expect("host connects");
 
@@ -3140,7 +3220,7 @@ mod tests {
             .checked_add(TOKEN_TTL)
             .expect("the token deadline fits");
         let socket = fixture.0.join(HOST_SOCKET_FILE);
-        let mut transport = test_host_transport(&fixture.0, Some(issued(deadline)));
+        let mut transport = test_host_transport(fixture.0.path(), Some(issued(deadline)));
         let daemon = std::process::id();
         let mut wrong_peer = UnixStream::connect(&socket).await.expect("peer connects");
 
@@ -3196,7 +3276,7 @@ mod tests {
         let deadline = Instant::now()
             .checked_add(TOKEN_TTL)
             .expect("the token deadline fits");
-        let mut transport = test_host_transport(&fixture.0, Some(issued(deadline)));
+        let mut transport = test_host_transport(fixture.0.path(), Some(issued(deadline)));
         let daemon = std::process::id();
 
         // No connection is made: a wait for the TTL would exceed this bound.
@@ -3220,7 +3300,7 @@ mod tests {
         let deadline = Instant::now()
             .checked_add(TOKEN_TTL)
             .expect("the token deadline fits");
-        let mut transport = test_host_transport(&fixture.0, Some(issued(deadline)));
+        let mut transport = test_host_transport(fixture.0.path(), Some(issued(deadline)));
         transport.close();
 
         let refused = timeout(
@@ -3277,7 +3357,7 @@ mod tests {
             .checked_add(TOKEN_TTL)
             .expect("the token deadline fits");
         let socket = fixture.0.join(HOST_SOCKET_FILE);
-        let mut transport = test_host_transport(&fixture.0, Some(issued(deadline)));
+        let mut transport = test_host_transport(fixture.0.path(), Some(issued(deadline)));
         let daemon = std::process::id();
         let mut peer = UnixStream::connect(&socket).await.expect("host connects");
 
@@ -3318,7 +3398,7 @@ mod tests {
             .checked_add(TOKEN_TTL)
             .expect("the token deadline fits");
         let socket = fixture.0.join(HOST_SOCKET_FILE);
-        let mut transport = test_host_transport(&fixture.0, Some(issued(deadline)));
+        let mut transport = test_host_transport(fixture.0.path(), Some(issued(deadline)));
         let daemon = std::process::id();
         let mut peer = UnixStream::connect(&socket).await.expect("host connects");
 
@@ -4011,9 +4091,12 @@ mod tests {
         RunningStall {
             child,
             pid: std::process::id(),
-            transport: test_transport(&fixture.0, Some(deadline)),
-            host: test_host_transport(&fixture.0, Some(issued(deadline))),
-            supervisor: Supervisor::new(fixture.0.clone(), PathBuf::from("/usr/bin/true")),
+            transport: test_transport(fixture.0.path(), Some(deadline)),
+            host: test_host_transport(fixture.0.path(), Some(issued(deadline))),
+            supervisor: Supervisor::new(
+                fixture.0.path().to_path_buf(),
+                PathBuf::from("/usr/bin/true"),
+            ),
             spec: PrepareFixture::spec(),
             started: Instant::now(),
             epoch: Instant::now(),
@@ -4148,7 +4231,7 @@ mod tests {
             .checked_add(TOKEN_TTL)
             .expect("the token deadline fits");
         let socket = fixture.0.join(SOCKET_FILE);
-        let mut transport = test_transport(&fixture.0, Some(deadline));
+        let mut transport = test_transport(fixture.0.path(), Some(deadline));
         let child = std::process::id();
 
         let mut start = START.to_vec();
@@ -4174,7 +4257,7 @@ mod tests {
             .checked_add(TOKEN_TTL)
             .expect("the token deadline fits");
         let socket = fixture.0.join(SOCKET_FILE);
-        let mut transport = test_transport(&fixture.0, Some(deadline));
+        let mut transport = test_transport(fixture.0.path(), Some(deadline));
         let child = std::process::id();
         let mut start = START.to_vec();
         start.push(b'\n');
@@ -4208,7 +4291,7 @@ mod tests {
         let past = Instant::now()
             .checked_sub(Duration::from_secs(1))
             .expect("the past deadline fits");
-        let mut transport = test_transport(&fixture.0, Some(past));
+        let mut transport = test_transport(fixture.0.path(), Some(past));
 
         assert!(matches!(
             transport.accept(std::process::id()).await,
@@ -4227,7 +4310,7 @@ mod tests {
             .checked_add(Duration::from_millis(500))
             .expect("the token deadline fits");
         let socket = fixture.0.join(SOCKET_FILE);
-        let mut transport = test_transport(&fixture.0, Some(deadline));
+        let mut transport = test_transport(fixture.0.path(), Some(deadline));
         let arrivals = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&arrivals);
 
@@ -4354,17 +4437,17 @@ mod tests {
             name: name.to_owned(),
             ..PrepareFixture::spec()
         };
-        let first = prepare(&fixture.0, &spec("Foo")).expect("the first name");
+        let first = prepare(fixture.0.path(), &spec("Foo")).expect("the first name");
 
         for variant in ["foo", "FOO", "fOo"] {
             assert!(matches!(
-                prepare(&fixture.0, &spec(variant)),
+                prepare(fixture.0.path(), &spec(variant)),
                 Err(SupervisorError::NameCollision)
             ));
         }
 
         drop(first);
-        assert!(prepare(&fixture.0, &spec("Foo")).is_ok());
+        assert!(prepare(fixture.0.path(), &spec("Foo")).is_ok());
     }
 
     #[test]
@@ -4381,7 +4464,7 @@ mod tests {
             .create(state_only.0.join("FOO"))
             .expect("the state-only case variant");
         assert!(matches!(
-            prepare(&state_only.0, &spec("foo")),
+            prepare(state_only.0.path(), &spec("foo")),
             Err(SupervisorError::NameCollision)
         ));
 
@@ -4397,7 +4480,7 @@ mod tests {
             .create(run.join("FOO"))
             .expect("the run-only case variant");
         assert!(matches!(
-            prepare(&run_only.0, &spec("foo")),
+            prepare(run_only.0.path(), &spec("foo")),
             Err(SupervisorError::NameCollision)
         ));
     }
@@ -4634,22 +4717,11 @@ mod tests {
         );
     }
 
-    struct PrepareFixture(PathBuf);
+    struct PrepareFixture(ScratchRoot);
 
     impl PrepareFixture {
         fn new() -> Self {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let pid = std::process::id();
-            let root = Path::new("/tmp").join(format!("barn-prep-{pid}-{n}"));
-            DirBuilder::new()
-                .mode(0o700)
-                .create(&root)
-                .expect("scratch root");
-
-            Self(root.canonicalize().expect("canonical scratch root"))
+            Self(ScratchRoot::new("prep").expect("scratch root"))
         }
 
         fn spec() -> StallSpec {
@@ -4667,23 +4739,66 @@ mod tests {
         }
     }
 
-    impl Drop for PrepareFixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    #[test]
+    fn a_socket_path_at_the_byte_limit_is_accepted() {
+        let path = PathBuf::from(format!("/p/{}", "a".repeat(SOCKET_PATH_MAX - 3)));
+        assert_eq!(path.as_os_str().len(), SOCKET_PATH_MAX);
+        assert!(check_socket_path(&path).is_ok());
+    }
+
+    #[test]
+    fn a_socket_path_one_byte_over_the_limit_is_refused() {
+        let path = PathBuf::from(format!("/p/{}", "a".repeat(SOCKET_PATH_MAX - 2)));
+        let expected = format!(
+            "socket path is {} bytes, over the {}-byte limit: {}",
+            SOCKET_PATH_MAX + 1,
+            SOCKET_PATH_MAX,
+            path.display()
+        );
+        assert_eq!(
+            check_socket_path(&path)
+                .expect_err("the over-limit path is refused")
+                .to_string(),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_socket_path_over_sun_len_is_refused_with_a_named_error() {
+        let fixture = PrepareFixture::new();
+        let mut spec = PrepareFixture::spec();
+        spec.name = "n".repeat(200);
+
+        let root = fixture
+            .0
+            .path()
+            .canonicalize()
+            .expect("canonical scratch root");
+        let socket = root.join("run").join(&spec.name).join(SOCKET_FILE);
+        let expected = format!(
+            "socket path is {} bytes, over the {}-byte limit: {}",
+            socket.as_os_str().len(),
+            SOCKET_PATH_MAX,
+            socket.display()
+        );
+
+        let Err(error) = prepare(fixture.0.path(), &spec) else {
+            panic!("the over-limit path is refused")
+        };
+        assert_eq!(error.to_string(), expected);
     }
 
     #[test]
     fn prepare_replaces_a_stale_run_directory_and_keeps_state() {
         let fixture = PrepareFixture::new();
         let spec = PrepareFixture::spec();
-        let first = prepare(&fixture.0, &spec).expect("first prepare");
+        let first = prepare(fixture.0.path(), &spec).expect("first prepare");
         let path = first.run_dir.path.clone();
         let record = Path::new(&first.state).join("record");
         fs::write(&record, b"keep").expect("stall record");
 
         assert_eq!(
-            prepare_failure(&fixture.0, &spec),
+            prepare_failure(fixture.0.path(), &spec),
             Some((
                 "locking stale stall run directory",
                 io::ErrorKind::WouldBlock
@@ -4702,7 +4817,7 @@ mod tests {
         drop(stale);
         fs::write(path.join(POLICY_FILE), b"stale").expect("stale policy");
 
-        let second = prepare(&fixture.0, &spec).expect("reclaim stale run dir");
+        let second = prepare(fixture.0.path(), &spec).expect("reclaim stale run dir");
         let bound = second.listener.local_addr().expect("new socket address");
         assert_eq!(bound.as_pathname(), Some(address.as_path()));
         assert_eq!(fs::read(record).ok().as_deref(), Some(b"keep".as_slice()));
@@ -4723,7 +4838,7 @@ mod tests {
     fn prepare_does_not_remove_unknown_entries_or_follow_a_run_directory_symlink() {
         let fixture = PrepareFixture::new();
         let spec = PrepareFixture::spec();
-        let first = prepare(&fixture.0, &spec).expect("first prepare");
+        let first = prepare(fixture.0.path(), &spec).expect("first prepare");
         let run = first.run_dir.path.clone();
         let state = PathBuf::from(&first.state);
         drop(first);
@@ -4733,7 +4848,7 @@ mod tests {
         let unknown = run.join("unknown");
         fs::write(&unknown, b"keep").expect("unknown entry");
         assert_eq!(
-            prepare_failure(&fixture.0, &spec),
+            prepare_failure(fixture.0.path(), &spec),
             Some((
                 "removing stale stall run directory",
                 io::ErrorKind::DirectoryNotEmpty
@@ -4747,7 +4862,7 @@ mod tests {
         fs::write(&record, b"state").expect("state entry named like a run entry");
         std::os::unix::fs::symlink(&state, &run).expect("run directory symlink");
         assert_eq!(
-            prepare_failure(&fixture.0, &spec),
+            prepare_failure(fixture.0.path(), &spec),
             Some((
                 "locking stale stall run directory",
                 io::ErrorKind::PermissionDenied
@@ -4763,7 +4878,7 @@ mod tests {
         let mut spec = PrepareFixture::spec();
         spec.grant.read_paths.push(state.clone());
 
-        let prepared = prepare(&fixture.0, &spec).expect("prepare fresh state");
+        let prepared = prepare(fixture.0.path(), &spec).expect("prepare fresh state");
         let mode = fs::symlink_metadata(&state)
             .ok()
             .filter(fs::Metadata::is_dir)
@@ -4882,7 +4997,7 @@ mod tests {
         let program = spec.program.canonicalize().expect("canonical program");
         let state = fixture.0.join("fixture");
 
-        let prepared = prepare(&fixture.0, &spec).expect("prepare");
+        let prepared = prepare(fixture.0.path(), &spec).expect("prepare");
         let bytes = fs::read(prepared.run_dir.path(POLICY_FILE)).expect("policy");
         let policy: SandboxState = serde_json::from_slice(&bytes).expect("policy");
         let grants: Vec<_> = policy
@@ -4912,7 +5027,7 @@ mod tests {
     /// The shim literals in the policy `prepare` writes for `spec`.
     fn shim_entries(spec: &StallSpec) -> Vec<PolicyEntry> {
         let fixture = PrepareFixture::new();
-        let prepared = prepare(&fixture.0, spec).expect("prepare");
+        let prepared = prepare(fixture.0.path(), spec).expect("prepare");
         let bytes = fs::read(prepared.run_dir.path(POLICY_FILE)).expect("policy");
         let policy: SandboxState = serde_json::from_slice(&bytes).expect("policy");
         let shim = [SHELL_LINK, "/bin/bash", "/bin/zsh", "/bin/dash"];
@@ -4998,7 +5113,7 @@ mod tests {
         let fixture = PrepareFixture::new();
         let shim = fake_shim(&fixture);
         let grant = Grant {
-            read_paths: vec![fixture.0.clone()],
+            read_paths: vec![fixture.0.path().to_path_buf()],
             ..Grant::default()
         };
 
@@ -5025,7 +5140,7 @@ mod tests {
         let fixture = PrepareFixture::new();
         let mut spec = shell_spec();
         spec.grant.executable = PrepareFixture::spec().grant.executable;
-        let refused = prepare(&fixture.0, &spec).err();
+        let refused = prepare(fixture.0.path(), &spec).err();
 
         assert!(matches!(
             refused,
@@ -5066,20 +5181,20 @@ mod tests {
             chmod(&state, mode).expect("set existing state mode");
 
             assert!(matches!(
-                prepare(&fixture.0, &spec),
+                prepare(fixture.0.path(), &spec),
                 Err(SupervisorError::StateDirectory)
             ));
         }
 
         chmod(&state, PRIVATE_DIR).expect("make the state private");
-        let prepared = prepare(&fixture.0, &spec).expect("accept private state");
+        let prepared = prepare(fixture.0.path(), &spec).expect("accept private state");
         assert_eq!(Path::new(&prepared.state), state);
     }
 
     #[test]
     fn a_private_directory_must_belong_to_the_expected_owner() {
         let fixture = PrepareFixture::new();
-        let meta = fs::symlink_metadata(&fixture.0).expect("private directory");
+        let meta = fs::symlink_metadata(fixture.0.path()).expect("private directory");
         let file = fixture.0.join("file");
         fs::write(&file, b"").expect("regular file");
         chmod(&file, PRIVATE_DIR).expect("match the directory mode");
@@ -5094,7 +5209,9 @@ mod tests {
     fn run_directory_creation_surfaces_errors_other_than_already_exists() {
         let fixture = PrepareFixture::new();
         let path = fixture.0.join("missing").join("run");
-        let uid = fs::metadata(&fixture.0).expect("fixture metadata").uid();
+        let uid = fs::metadata(fixture.0.path())
+            .expect("fixture metadata")
+            .uid();
         let failure = match RunDir::create(path, uid) {
             Err(SupervisorError::Io { operation, source }) => Some((operation, source.kind())),
             _ => None,
@@ -5112,7 +5229,9 @@ mod tests {
     #[test]
     fn locking_requires_directory_type_owner_and_private_mode_independently() {
         let fixture = PrepareFixture::new();
-        let uid = fs::metadata(&fixture.0).expect("fixture metadata").uid();
+        let uid = fs::metadata(fixture.0.path())
+            .expect("fixture metadata")
+            .uid();
         let file = fixture.0.join("file");
         fs::write(&file, b"").expect("regular file");
         chmod(&file, PRIVATE_DIR).expect("match the directory mode");
@@ -5120,13 +5239,13 @@ mod tests {
         let error = |path: &Path, uid| lock_dir(path, uid).err().map(|err| err.kind());
 
         assert_eq!(error(&file, uid), denied);
-        assert_eq!(error(&fixture.0, uid ^ 1), denied);
+        assert_eq!(error(fixture.0.path(), uid ^ 1), denied);
 
-        chmod(&fixture.0, 0o740).expect("add only a group read bit");
-        assert_eq!(error(&fixture.0, uid), denied);
+        chmod(fixture.0.path(), 0o740).expect("add only a group read bit");
+        assert_eq!(error(fixture.0.path(), uid), denied);
 
-        chmod(&fixture.0, PRIVATE_DIR).expect("restore private mode");
-        assert_eq!(error(&fixture.0, uid), None);
+        chmod(fixture.0.path(), PRIVATE_DIR).expect("restore private mode");
+        assert_eq!(error(fixture.0.path(), uid), None);
     }
 
     #[test]
@@ -5134,7 +5253,7 @@ mod tests {
         let fixture = PrepareFixture::new();
         let replacement = fixture.0.join("replacement");
         fs::create_dir(&replacement).expect("different directory");
-        let a = fs::metadata(&fixture.0).expect("original directory");
+        let a = fs::metadata(fixture.0.path()).expect("original directory");
         let b = fs::metadata(replacement).expect("replacement metadata");
 
         assert_eq!(
@@ -5160,7 +5279,7 @@ mod tests {
         let unlink_error = fs::remove_file(entry).expect_err("cannot unlink").kind();
 
         assert_eq!(
-            remove_run_dir(&fixture.0).err().map(|err| err.kind()),
+            remove_run_dir(fixture.0.path()).err().map(|err| err.kind()),
             Some(unlink_error)
         );
     }

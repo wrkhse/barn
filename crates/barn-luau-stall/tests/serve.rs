@@ -1,15 +1,22 @@
 //! Fake-peer lifecycle tests: a stall answers over a socket pair, with no barn
 //! process, no real listener and no spawned binary.
 
+use std::collections::BTreeMap;
+use std::fs::{self, DirBuilder};
 use std::io;
+use std::io::ErrorKind;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use barn_luau::{Capabilities, Limits, Sandbox};
 use barn_luau_stall::bridge::real_clock;
 use barn_luau_stall::capabilities_for;
 use barn_luau_stall::control::ControlBridge;
-use barn_luau_stall::serve::{MAX_IN_FLIGHT, ServeError, serve};
+use barn_luau_stall::control::ControlCall;
+use barn_luau_stall::serve::{MAX_IN_FLIGHT, ServeError, serve, serve_with_pending};
+use barn_stall::client::into_parts;
+use barn_stall::connect;
 use barn_stall::protocol::deny::{
     BAD_FRAME, OVERSIZE_FRAME, OVERSIZE_REPLY, STALL_BUSY, STALL_DRAINING,
 };
@@ -29,10 +36,9 @@ const DRAIN_CALL_MS: u64 = 2000;
 /// Short enough that an unbounded loop reaches the engine's deadline limit.
 const LIMIT_CALL_MS: u64 = 100;
 const WAIT: Duration = Duration::from_secs(2);
+const MAX_ATTEMPTS: u32 = 16;
 
 type BoxError = Box<dyn std::error::Error>;
-
-static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// The plugin answers every framed request in the shared fixture with the
 /// fixture reply. The engine sees the call's input as the hook payload and
@@ -133,31 +139,55 @@ fn control_hook(id: u64) -> String {
     .to_string()
 }
 
-struct PluginFolder(PathBuf);
+/// A scratch root created with exclusive, bounded retries and cleaned up on drop.
+struct ScratchRoot {
+    path: PathBuf,
+}
 
-impl PluginFolder {
-    fn new() -> Result<Self, io::Error> {
-        let root = std::env::temp_dir().join(format!(
-            "barn-luau-stall-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&root)?;
-        Ok(Self(root))
-    }
-
-    fn write(&self, name: &str, body: &str) -> Result<(), io::Error> {
-        std::fs::write(self.0.join(name), body)
+impl ScratchRoot {
+    fn new(label: &str) -> io::Result<Self> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let pid = std::process::id() % 10_000_000;
+        for attempt in 0..MAX_ATTEMPTS {
+            let counter = NEXT.fetch_add(1, Ordering::Relaxed) % 10_000_000;
+            let path =
+                PathBuf::from("/tmp").join(format!("{label}-{pid:07}-{counter:07}-{attempt}"));
+            match DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            "no free scratch root",
+        ))
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 }
 
-impl Drop for PluginFolder {
+impl Drop for ScratchRoot {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct PluginFolder(ScratchRoot);
+
+impl PluginFolder {
+    fn new() -> Result<Self, io::Error> {
+        Ok(Self(ScratchRoot::new("barn-luau-stall")?))
+    }
+
+    fn write(&self, name: &str, body: &str) -> Result<(), io::Error> {
+        std::fs::write(self.0.path().join(name), body)
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -819,4 +849,176 @@ async fn a_late_control_envelope_with_another_id_is_skipped_and_the_next_hook_is
     drop(peer.wire);
     let outcome = finish(peer.task).await.expect("serve stops");
     assert!(matches!(outcome, Err(ServeError::Closed)));
+}
+
+/// Build the serving sandbox exactly as `peer_with` does: probe the manifest,
+/// then grant the capabilities the plugin declared needs for.
+fn serving_fixture() -> Result<
+    (
+        PluginFolder,
+        Sandbox,
+        tokio::sync::mpsc::UnboundedReceiver<ControlCall>,
+    ),
+    BoxError,
+> {
+    let folder = PluginFolder::new()?;
+    folder.write("plugin.luau", PLUGIN)?;
+    let limits = Limits::new(MEMORY_BYTES, CALL_MS)?;
+    let (bridge, control_rx) = ControlBridge::new();
+    let probe = Sandbox::new(folder.path(), limits, Capabilities::default(), real_clock())?;
+    let manifest = probe.manifest()?;
+    let needs = manifest
+        .get("needs")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "manifest has no needs array"))?;
+    let capabilities = capabilities_for(needs, bridge)?;
+    let sandbox = Sandbox::new(folder.path(), limits, capabilities, real_clock())?;
+    Ok((folder, sandbox, control_rx))
+}
+
+#[tokio::test]
+async fn a_reply_and_a_hook_frame_in_one_host_write_are_both_served() {
+    let (folder, sandbox, control_rx) = serving_fixture().expect("the serving fixture");
+
+    let socket_path = folder.path().join("stall.sock");
+    let state = folder.path().to_string_lossy().into_owned();
+    let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind the socket");
+
+    // The host answers `stall.start` and writes a hook frame in the same
+    // write, so the frame is already in the kernel buffer when `connect` reads
+    // the reply through its BufReader.
+    let host = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept the stall");
+        let mut reader = BufReader::new(&mut stream);
+        let mut request = String::new();
+        let _ = reader
+            .read_line(&mut request)
+            .await
+            .expect("read the stall.start request");
+        let request: Value = serde_json::from_str(&request).map_err(io::Error::other)?;
+        assert_eq!(
+            request["method"],
+            json!("stall.start"),
+            "not a start request"
+        );
+        let stream = reader.into_inner();
+
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "state": state },
+        })
+        .to_string();
+        let frame = FRAMES.lines().next().expect("the first fixture frame");
+        let both = format!("{reply}\n{frame}\n");
+        stream.write_all(both.as_bytes()).await?;
+
+        let mut reply_reader = BufReader::new(stream);
+        let mut line = String::new();
+        let _ = tokio::time::timeout(WAIT, reply_reader.read_line(&mut line))
+            .await
+            .map_err(|_| io::Error::other("timed out waiting for the served reply"))??;
+        Ok::<String, io::Error>(line)
+    });
+
+    let stall_socket = socket_path.clone();
+    let (reader, _) =
+        tokio::task::spawn_blocking(move || connect(&stall_socket, "token", BTreeMap::new()))
+            .await
+            .expect("the stall connects")
+            .expect("the handshake succeeds");
+    let (socket, pending) = into_parts(reader);
+    let frame = FRAMES.lines().next().expect("the first fixture frame");
+    assert_eq!(pending, format!("{frame}\n").as_bytes());
+    socket.set_nonblocking(true).expect("set nonblocking");
+    let stream = tokio::net::UnixStream::from_std(socket).expect("an async stream");
+    let serve_task = tokio::spawn(serve_with_pending(stream, pending, sandbox, control_rx));
+
+    let line = host
+        .await
+        .expect("the host task joins")
+        .expect("a served reply");
+    assert_eq!(
+        line,
+        "{\"type\":\"hook\",\"id\":1,\"outcome\":{\"deny\":{\"reason\":\"push blocked\"}}}\n"
+    );
+    serve_task.abort();
+}
+
+#[tokio::test]
+async fn a_split_frame_is_served_from_buffered_bytes_then_the_socket() {
+    let (folder, sandbox, control_rx) = serving_fixture().expect("the serving fixture");
+
+    let socket_path = folder.path().join("stall.sock");
+    let state = folder.path().to_string_lossy().into_owned();
+    let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind the socket");
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+
+    let frame = FRAMES.lines().next().expect("the first fixture frame");
+    let midpoint = frame.len() / 2;
+    let (first, second) = frame.split_at(midpoint);
+
+    // The host writes only the first half of the frame with the reply, then
+    // waits until `into_parts` has captured it before writing the second half.
+    let host = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept the stall");
+        let mut reader = BufReader::new(&mut stream);
+        let mut request = String::new();
+        let _ = reader
+            .read_line(&mut request)
+            .await
+            .expect("read the stall.start request");
+        let request: Value = serde_json::from_str(&request).map_err(io::Error::other)?;
+        assert_eq!(
+            request["method"],
+            json!("stall.start"),
+            "not a start request"
+        );
+        let stream = reader.into_inner();
+
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "state": state },
+        })
+        .to_string();
+        assert_eq!(format!("{first}{second}"), frame);
+
+        stream
+            .write_all(format!("{reply}\n{first}").as_bytes())
+            .await?;
+        released
+            .await
+            .expect("the host is released after the handshake");
+        stream.write_all(format!("{second}\n").as_bytes()).await?;
+
+        let mut reply_reader = BufReader::new(stream);
+        let mut line = String::new();
+        let _ = tokio::time::timeout(WAIT, reply_reader.read_line(&mut line))
+            .await
+            .map_err(|_| io::Error::other("timed out waiting for the served reply"))??;
+        Ok::<String, io::Error>(line)
+    });
+
+    let stall_socket = socket_path.clone();
+    let (reader, _) =
+        tokio::task::spawn_blocking(move || connect(&stall_socket, "token", BTreeMap::new()))
+            .await
+            .expect("the stall connects")
+            .expect("the handshake succeeds");
+    let (socket, pending) = into_parts(reader);
+    assert_eq!(pending, first.as_bytes());
+    release.send(()).expect("the host waits for the handshake");
+    socket.set_nonblocking(true).expect("set nonblocking");
+    let stream = tokio::net::UnixStream::from_std(socket).expect("an async stream");
+    let serve_task = tokio::spawn(serve_with_pending(stream, pending, sandbox, control_rx));
+
+    let line = host
+        .await
+        .expect("the host task joins")
+        .expect("a served reply");
+    assert_eq!(
+        line,
+        "{\"type\":\"hook\",\"id\":1,\"outcome\":{\"deny\":{\"reason\":\"push blocked\"}}}\n"
+    );
+    serve_task.abort();
 }

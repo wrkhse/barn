@@ -65,6 +65,12 @@ After a bad frame from the host, barn exits 1 without draining.
   `proto.sock`, `host.sock` and `policy.json` from a stale run directory,
   leaving the stall's state folder intact. Any other entry in that directory makes the
   start fail with `removing stale stall run directory` (`DirectoryNotEmpty`).
+- The socket path `state_dir/run/<stall>/proto.sock` must not exceed the Unix
+  `sun_path` capacity in bytes: 103 on macOS and 107 on Linux, because one byte
+  is reserved for the terminating NUL. `host.sock` in the same directory is one
+  byte shorter. barn checks the final path before binding and refuses with
+  `socket path is <len> bytes, over the <max>-byte limit: <path>`; the launch
+  failure line carries the same message. No stall name is capped.
 - barn also binds `state_dir/run/<stall>/host.sock` before spawning the
   stall, a Unix socket with mode `0600` in the same directory with mode
   `0700`. tack receives the socket's absolute path and a single-use host
@@ -97,7 +103,12 @@ After a bad frame from the host, barn exits 1 without draining.
   A `stall.start` at or after that deadline is refused as `TokenExpired`: barn
   drops the token unspent and closes the connection without a reply, so only a
   restart issues a new one.
-- One JSON-RPC 2.0 message per line, each terminated by `\n`.
+- One JSON-RPC 2.0 message per line, each terminated by `\n`. Reading a reply
+  must stop at its newline: bytes that arrive after it are the next frame and
+  must stay available to the frame reader, not be discarded with the handshake
+  buffer. The stall-side client exposes `barn_stall::client::into_parts` to
+  unwrap the reader with those bytes. `BufReader::into_inner()` must not be
+  used on a handshake reader because it drops bytes after the reply line.
 - A line is at most 8 MiB in bytes, its terminating newline included,
   `MAX_LINE_BYTES` in `barn-stall`. A longer request line is answered with
   `-32600` and an `id` of `null`, because the line was never parsed, and then the

@@ -13,6 +13,7 @@ use std::time::Duration;
 use barn::Grant;
 use barn::supervisor::{StallSpec, Supervisor};
 use barn_stall::protocol::method;
+use barn_test_support::ScratchRoot;
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncWriteExt;
@@ -34,15 +35,12 @@ fn in_ci() -> bool {
 }
 
 /// A scratch folder with a state root, removed on drop.
-struct Scratch(PathBuf);
+struct Scratch(ScratchRoot);
 
 impl Scratch {
     fn new() -> io::Result<Self> {
-        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("barn-nonddebian-{}-{seq}", std::process::id()));
-
-        let _ = fs::remove_dir_all(&dir);
+        NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = ScratchRoot::new("nonddebian")?;
         fs::create_dir_all(dir.join("state"))?;
 
         Ok(Self(dir))
@@ -50,12 +48,6 @@ impl Scratch {
 
     fn state(&self) -> PathBuf {
         self.0.join("state")
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -93,7 +85,11 @@ fn non_debian_library_dir() -> Option<PathBuf> {
 /// A file under the granted library root that the sandbox must refuse to write.
 fn write_target(library: &Path) -> PathBuf {
     let seq = NEXT.load(Ordering::Relaxed);
-    library.join(format!("barn-nonddebian-{}-{seq}", std::process::id()))
+    library.join(format!(
+        "barn-nonddebian-{}-{:06}",
+        std::process::id(),
+        seq % 1_000_000
+    ))
 }
 
 /// The real `barn-exec` and `barn-luau-stall` binaries. cargo-nextest builds
