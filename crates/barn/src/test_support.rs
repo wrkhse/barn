@@ -66,3 +66,17 @@ impl Drop for ScratchRoot {
         let _ = fs::remove_dir_all(&self.path);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ScratchRoot;
+
+    #[test]
+    fn a_dropped_scratch_root_removes_its_directory() {
+        let root = ScratchRoot::new("drop").expect("a scratch root");
+        let path = root.path().to_path_buf();
+        assert!(path.is_dir(), "the guard creates its root");
+        drop(root);
+        assert!(!path.exists(), "dropping the guard removes its root");
+    }
+}
