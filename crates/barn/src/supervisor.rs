@@ -56,6 +56,8 @@ const PRIVATE_DIR: u32 = 0o700;
 const PRIVATE_FILE: u32 = 0o600;
 const SOCKET_FILE: &str = "proto.sock";
 const HOST_SOCKET_FILE: &str = "host.sock";
+/// The usable bytes of Unix `sun_path` (104/108 including the terminating NUL).
+const SOCKET_PATH_MAX: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
 const POLICY_FILE: &str = "policy.json";
 /// The shell shim; a grant that lets a stall execute it gets `SHELL_GRANTS`.
 const SHELL_SHIM: &str = "/bin/sh";
@@ -507,6 +509,13 @@ pub enum SupervisorError {
         operation: &'static str,
         /// The underlying system error.
         source: io::Error,
+    },
+    /// A socket path cannot exceed the platform's `sun_path` capacity.
+    #[error("socket path is {len} bytes, over the {max}-byte limit: {path}")]
+    SocketPathTooLong {
+        path: PathBuf,
+        len: usize,
+        max: usize,
     },
     /// A process starts without an observable PID.
     #[error("spawned stall has no PID")]
@@ -2101,6 +2110,7 @@ fn prepare(state_dir: &Path, spec: &StallSpec) -> Result<Prepared> {
     let caps = allow_shell(caps, shell)?;
 
     let socket = run_dir.path(SOCKET_FILE);
+    check_socket_path(&socket)?;
     let listener = io_at("binding stall socket", StdUnixListener::bind(&socket))?;
     io_at(
         "setting stall socket nonblocking",
@@ -2385,6 +2395,19 @@ fn new_token() -> Result<String> {
 
 fn io_at<T>(operation: &'static str, result: io::Result<T>) -> Result<T> {
     result.map_err(|source| SupervisorError::Io { operation, source })
+}
+
+/// Checks a socket path before bind so the error names the path and byte count.
+fn check_socket_path(path: &Path) -> Result<()> {
+    let len = path.as_os_str().len();
+    if len > SOCKET_PATH_MAX {
+        return Err(SupervisorError::SocketPathTooLong {
+            path: path.to_path_buf(),
+            len,
+            max: SOCKET_PATH_MAX,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4684,8 +4707,11 @@ mod tests {
 
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let pid = std::process::id();
-            let root = Path::new("/tmp").join(format!("barn-prep-{pid}-{n}"));
+            let root = Path::new("/tmp").join(format!(
+                "bp-{:06}-{:06}",
+                std::process::id() % 1_000_000,
+                n % 1_000_000
+            ));
             DirBuilder::new()
                 .mode(0o700)
                 .create(&root)
@@ -4716,6 +4742,30 @@ mod tests {
     }
 
     #[test]
+    fn a_socket_path_at_the_byte_limit_is_accepted() {
+        let path = PathBuf::from(format!("/p/{}", "a".repeat(SOCKET_PATH_MAX - 3)));
+        assert_eq!(path.as_os_str().len(), SOCKET_PATH_MAX);
+        assert!(check_socket_path(&path).is_ok());
+    }
+
+    #[test]
+    fn a_socket_path_one_byte_over_the_limit_is_refused() {
+        let path = PathBuf::from(format!("/p/{}", "a".repeat(SOCKET_PATH_MAX - 2)));
+        let expected = format!(
+            "socket path is {} bytes, over the {}-byte limit: {}",
+            SOCKET_PATH_MAX + 1,
+            SOCKET_PATH_MAX,
+            path.display()
+        );
+        assert_eq!(
+            check_socket_path(&path)
+                .expect_err("the over-limit path is refused")
+                .to_string(),
+            expected
+        );
+    }
+
+    #[test]
     fn a_socket_path_over_sun_len_is_refused_with_a_named_error() {
         let fixture = PrepareFixture::new();
         let mut spec = PrepareFixture::spec();
@@ -4729,7 +4779,10 @@ mod tests {
             socket.display()
         );
 
-        let error = prepare(&fixture.0, &spec).expect_err("the over-limit path is refused");
+        let error = match prepare(&fixture.0, &spec) {
+            Ok(_) => panic!("the over-limit path is refused"),
+            Err(error) => error,
+        };
         assert_eq!(error.to_string(), expected);
     }
 

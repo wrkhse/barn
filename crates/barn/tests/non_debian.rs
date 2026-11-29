@@ -39,8 +39,11 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> io::Result<Self> {
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("barn-nonddebian-{}-{seq}", std::process::id()));
+        let dir = PathBuf::from("/tmp").join(format!(
+            "barn-nonddebian-{}-{:06}",
+            std::process::id(),
+            seq % 1_000_000
+        ));
 
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("state"))?;
@@ -93,7 +96,11 @@ fn non_debian_library_dir() -> Option<PathBuf> {
 /// A file under the granted library root that the sandbox must refuse to write.
 fn write_target(library: &Path) -> PathBuf {
     let seq = NEXT.load(Ordering::Relaxed);
-    library.join(format!("barn-nonddebian-{}-{seq}", std::process::id()))
+    library.join(format!(
+        "barn-nonddebian-{}-{:06}",
+        std::process::id(),
+        seq % 1_000_000
+    ))
 }
 
 /// The real `barn-exec` and `barn-luau-stall` binaries. cargo-nextest builds

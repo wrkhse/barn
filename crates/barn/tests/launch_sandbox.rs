@@ -62,8 +62,11 @@ fn must_res<T, E>(value: Result<T, E>, what: &str) -> T {
 impl Launch {
     fn new() -> io::Result<Self> {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("barn-launch-{}-{n}", std::process::id()));
+        let dir = PathBuf::from("/tmp").join(format!(
+            "barn-launch-{}-{:06}",
+            std::process::id(),
+            n % 1_000_000
+        ));
         let _ = fs::remove_dir_all(&dir);
         let plugin = dir.join(format!("plugin-{n}"));
         let state = dir.join("state");

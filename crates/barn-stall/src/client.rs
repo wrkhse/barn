@@ -642,12 +642,12 @@ mod tests {
         fn new(label: &str) -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let unique = format!(
-                "barn-stall-{}-{}-{}",
+                "barn-stall-{}-{:06}-{:06}",
                 label,
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
+                std::process::id() % 1_000_000,
+                NEXT.fetch_add(1, Ordering::Relaxed) % 1_000_000
             );
-            let path = std::env::temp_dir().join(unique);
+            let path = PathBuf::from("/tmp").join(unique);
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).expect("a scratch directory");
             Self(path)

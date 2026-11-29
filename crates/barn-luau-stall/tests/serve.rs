@@ -141,10 +141,10 @@ struct PluginFolder(PathBuf);
 
 impl PluginFolder {
     fn new() -> Result<Self, io::Error> {
-        let root = std::env::temp_dir().join(format!(
-            "barn-luau-stall-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
+        let root = PathBuf::from("/tmp").join(format!(
+            "barn-luau-stall-{:06}-{:06}",
+            std::process::id() % 1_000_000,
+            NEXT.fetch_add(1, Ordering::Relaxed) % 1_000_000
         ));
         std::fs::create_dir_all(&root)?;
         Ok(Self(root))

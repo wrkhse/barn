@@ -287,6 +287,17 @@ impl StartError {
             Self::EndpointTooLong => "endpoint line too long",
         }
     }
+
+    /// The reason written to the launch line, with detail when the socket path is too long.
+    fn reason_detail(&self) -> String {
+        if let Self::Supervisor(SupervisorError::SocketPathTooLong { path, len, max }) = self {
+            return format!(
+                "socket path is {len} bytes, over the {max}-byte limit: {}",
+                path.display()
+            );
+        }
+        self.reason().to_owned()
+    }
 }
 
 /// A launch failure and whether the protocol line already reached stdout.
@@ -862,7 +873,7 @@ fn write_line(mut stdout: impl Write, line: &[u8]) -> Result<(), StartError> {
 /// report on stderr is always written.
 fn report_failure(stdout: &mut impl Write, stderr: &mut impl Write, failure: &StartFailure) {
     if !failure.endpoint_written {
-        let line = error_line(failure.error.reason());
+        let line = error_line(&failure.error.reason_detail());
         let _ = write_line(stdout, &line);
     }
 
@@ -896,6 +907,17 @@ mod tests {
         state_dir_from, write_endpoint, write_endpoint_to, write_line,
     };
     use crate::supervisor::spawn_stall_reader;
+
+    fn short_root(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        PathBuf::from("/tmp").join(format!(
+            "bt-{label}-{:06}-{:06}",
+            std::process::id() % 1_000_000,
+            n % 1_000_000
+        ))
+    }
 
     /// A sink that writes a prefix, then fails, to model a broken stdout.
     #[derive(Debug)]
@@ -1438,6 +1460,34 @@ mod tests {
     }
 
     #[test]
+    fn a_socket_path_failure_line_names_the_length_and_limit() {
+        let failure =
+            StartFailure::before(StartError::Supervisor(SupervisorError::SocketPathTooLong {
+                path: PathBuf::from("/tmp/over-long.sock"),
+                len: 104,
+                max: 103,
+            }));
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        report_failure(&mut stdout, &mut stderr, &failure);
+
+        let stdout = String::from_utf8(stdout).expect("stdout is UTF-8");
+        let stderr = String::from_utf8(stderr).expect("stderr is UTF-8");
+
+        assert_eq!(
+            stdout,
+            format!(
+                "{\"protocol\":1,\"error\":\"socket path is 104 bytes, over the 103-byte limit: /tmp/over-long.sock\"}\n"
+            )
+        );
+        assert_eq!(
+            stderr,
+            "barn stall start: socket path is 104 bytes, over the 103-byte limit: /tmp/over-long.sock\n"
+        );
+    }
+
+    #[test]
     fn a_partial_stdout_write_is_after_and_adds_no_second_line() {
         let endpoint = HostEndpoint {
             socket_path: PathBuf::from("/run/host.sock"),
@@ -1831,7 +1881,7 @@ mod tests {
             return;
         }
 
-        let root = std::env::temp_dir().join(format!("barn-cli-host-{}", std::process::id()));
+        let root = short_root("host");
         let helper = root.join("fixture-exec");
         fs::create_dir_all(&root).expect("a scratch state root");
         fs::write(&helper, "#!/bin/sh\nshift\nexec \"$@\"\n").expect("a helper script");
@@ -1980,7 +2030,7 @@ mod tests {
             return;
         }
 
-        let root = std::env::temp_dir().join(format!("barn-cli-drain-{}", std::process::id()));
+        let root = short_root("drain");
         let helper = root.join("fixture-exec");
         fs::create_dir_all(&root).expect("a scratch state root");
         fs::write(&helper, "#!/bin/sh\nshift\nexec \"$@\"\n").expect("a helper script");
@@ -2023,7 +2073,7 @@ mod tests {
             return;
         }
 
-        let root = std::env::temp_dir().join(format!("barn-d-{}", std::process::id()));
+        let root = short_root("exit");
         let helper = root.join("fixture-exec");
         fs::create_dir_all(&root).expect("a scratch state root");
         fs::write(&helper, "#!/bin/sh\nshift\nexit 1\n").expect("a helper script");

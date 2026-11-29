@@ -35,8 +35,12 @@ struct Scratch {
 impl Scratch {
     fn new() -> io::Result<Self> {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-        let dir = base.join(format!("barn-supervisor-{}-{n}", std::process::id()));
+        let base = PathBuf::from("/tmp");
+        let dir = base.join(format!(
+            "barn-supervisor-{}-{:06}",
+            std::process::id(),
+            n % 1_000_000
+        ));
 
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("state"))?;
