@@ -41,6 +41,15 @@ jobs:
           channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
       - run: cargo fmt --all -- --check
+      - name: Test review no-result check
+        shell: bash
+        run: bash .github/scripts/test-check-review-output.sh
+      - name: Test posted verdict anchoring
+        shell: bash
+        run: bash .github/scripts/test-review-post.sh
+      - name: Test review bootstrap fail-closed
+        shell: bash
+        run: bash .github/scripts/test-review-bootstrap.sh
 
   clippy:
     needs: [fmt]
@@ -502,16 +511,31 @@ jobs:
         run: |
           set -euo pipefail
           git cat-file -e "${BASE_SHA}^{commit}"
-          git checkout "${BASE_SHA}" -- .github/scripts
-          # Unchanged files come from the base SHA; only base-absent new files
-          # come from HEAD, each guard-checked by git cat-file.
+          # The review job must use exactly the base scripts tree: drop the
+          # PR's whole tree first so unlisted PR-added scripts cannot survive.
+          rm -rf -- .github/scripts
+          git checkout "$BASE_SHA" -- .github/scripts
+          # Only these allowlisted files may be restored from HEAD, and only
+          # when the PR adds them. check-review-output.sh is new in this PR;
+          # the others already exist in base. The loop below names an
+          # error for an allowlisted file absent from base and not added.
           for f in \
             .github/scripts/review-prompt.txt \
             .github/scripts/enforce-review-verdict.sh \
             .github/scripts/enforce-review-verdict.jq \
-            .github/scripts/test-enforce-verdict.sh
+            .github/scripts/test-enforce-verdict.sh \
+            .github/scripts/check-review-output.sh
           do
-            git cat-file -e "$BASE_SHA:$f" 2>/dev/null || git checkout HEAD -- "$f"
+            add_status=$(git diff --name-status "$BASE_SHA" HEAD -- "$f")
+            if git cat-file -e "$BASE_SHA:$f" 2>/dev/null; then
+              continue
+            elif [ "$add_status" = "A"$'\t'"$f" ]; then
+              git cat-file -e "$BASE_SHA:$f" || git checkout HEAD -- "$f"
+              echo "::notice::$f is added by this PR; restored from HEAD"
+            else
+              echo "::error::$f is absent from base and not added by this PR; refusing HEAD fallback"
+              exit 1
+            fi
           done
           git status --short -- .github/scripts
       - name: Fetch PR metadata
@@ -620,14 +644,14 @@ jobs:
           timeout --kill-after=10s "${REVIEW_TIMEOUT_SEC}s" \
             opencode run --model "$MODEL" --variant low --format json \
             < "$RUNNER_TEMP/review-prompt.txt" > "$events" || status=$?
-          if [ "$status" -eq 0 ] && [ -s "$events" ] && \
-             jq -es 'any(.[]; .type == "error") | not' "$events" > /dev/null && \
-             jq -es 'any(.[]; .type == "text" and ((.part.text // "") | contains("<!-- opencode-review -->")))' "$events" > /dev/null; then
+          # A primary no-result is retryable: annotate it as a warning so a
+          # successful fallback leaves a green job with no error annotation.
+          if bash .github/scripts/check-review-output.sh "$events" "$status" "$MODEL" warning; then
             echo "failed=false" >> "$GITHUB_OUTPUT"
             echo "REVIEW_MODEL=$MODEL" >> "$GITHUB_ENV"
           else
             echo "failed=true" >> "$GITHUB_OUTPUT"
-            echo "::warning::Primary review with $MODEL failed (status $status); retrying once with $REVIEW_FALLBACK_MODEL."
+            echo "::warning::Primary review with $MODEL failed; retrying once with $REVIEW_FALLBACK_MODEL."
           fi
       - name: Review (fallback)
         id: review_fallback
@@ -646,14 +670,12 @@ jobs:
           timeout --kill-after=10s "${REVIEW_TIMEOUT_SEC}s" \
             opencode run --model "$MODEL" --variant low --format json \
             < "$RUNNER_TEMP/review-prompt.txt" > "$events" || status=$?
-          if [ "$status" -eq 0 ] && [ -s "$events" ] && \
-             jq -es 'any(.[]; .type == "error") | not' "$events" > /dev/null && \
-             jq -es 'any(.[]; .type == "text" and ((.part.text // "") | contains("<!-- opencode-review -->")))' "$events" > /dev/null; then
+          if bash .github/scripts/check-review-output.sh "$events" "$status" "$MODEL"; then
             echo "failed=false" >> "$GITHUB_OUTPUT"
             echo "REVIEW_MODEL=$MODEL" >> "$GITHUB_ENV"
           else
             echo "failed=true" >> "$GITHUB_OUTPUT"
-            echo "::error::Primary and fallback reviews both failed (fallback status $status for $MODEL)."
+            echo "::error::Primary and fallback reviews both failed for $MODEL; see the named errors above."
             exit 1
           fi
       # Posts the marker comment and inline review, then removes or

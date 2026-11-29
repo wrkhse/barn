@@ -84,23 +84,58 @@ events_diagnostics() {
   tail -n 5 -- "$events" | cut -c 1-400
 }
 
-# Prints the first verdict line, if present, without surrounding whitespace.
+# Prints the verdict only when it is the line immediately after a line-1
+# marker. A verdict-looking line quoted from the diff anywhere else is not a
+# verdict: returning empty makes validate_reply use the JSON-derived verdict.
 verdict_line() {
-  awk '
-    { line = $0; sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line) }
-    line ~ /^\*\*Verdict:[^*]*\*\*$/ {
-      print line
+  awk -v marker="$review_marker" '
+    NR == 1 {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      if (line != marker) exit
+      next
+    }
+    NR == 2 {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      if (line ~ /^\*\*Verdict:[^*]*\*\*$/) print line
       exit
     }
   '
 }
+
+# One fence rule for both the block splitter and the summary: backtick and
+# tilde fences, opening run of 3+, closing only on the same character with a
+# run at least as long and no info string. A line with two or more runs is
+# self-closing and never toggles.
+fence_awk='
+function fence_parse(s,   t, c, n, i, m, rest, info) {
+  t = s
+  sub(/^[[:space:]]*/, "", t)
+  c = substr(t, 1, 1)
+  if (c != "`" && c != "~") return ""
+  n = 0
+  while (substr(t, n + 1, 1) == c) n++
+  if (n < 3) return ""
+  rest = substr(t, n + 1)
+  m = 0
+  for (i = 1; i <= length(rest); i++) {
+    if (substr(rest, i, 1) == c) { m++; if (m >= 3) return "" }
+    else m = 0
+  }
+  info = (rest ~ /[^[:space:]]/) ? 1 : 0
+  return c SUBSEP n SUBSEP info
+}
+'
 
 # Prints the prose after the verdict (or from the start if there is no verdict)
 # up to the first bullet, findings block, backtick fence of any language, or line
 # that is only a JSON array. Drops headings, HTML comments, trailing run links, and
 # leading, trailing and repeated blank lines.
 summary_text() {
-  VERDICT="$1" awk '
+  VERDICT="$1" awk "${fence_awk}"'
     function trim(s) {
       sub(/^[[:space:]]+/, "", s)
       sub(/[[:space:]]+$/, "", s)
@@ -109,6 +144,7 @@ summary_text() {
     function blank(s) { return s ~ /^[[:space:]]*$/ }
 
     BEGIN { after = ENVIRON["VERDICT"] == "" }
+    fence_parse($0) != "" { exit }
     !after { after = trim($0) == ENVIRON["VERDICT"]; next }
     /^[[:space:]]*<!-- opencode-findings-json/ { exit }
     /^[[:space:]]*([-*+]|[0-9]+[.)])[[:space:]]/ { exit }
@@ -127,28 +163,45 @@ summary_text() {
   '
 }
 
-# Prints the lines of the reply's last closed findings block: those between a line
-# that is exactly the opener and the next line that is only -->. The reply ends
-# with its block, so an example block quoted earlier, in a fence or the prose, is
-# skipped. An opener inside an open block starts the block again. Fails when no
-# block is closed.
-findings_block() {
-  awk '
-    /^<!-- opencode-findings-json[[:space:]]*$/ { open = 1; n = 0; next }
-    open && /^-->[[:space:]]*$/ {
-      open = 0
-      found = 1
-      last = ""
-      for (i = 1; i <= n; i++) last = last lines[i] "\n"
-      next
+# Split every closed findings block outside a code fence into
+# $dir/block-N.json, and write the count to $dir/count. Both backtick and
+# tilde fences use the shared rule; one that never closes leaves the rest of
+# the reply fenced, matching summary_text's rule.
+# Blocks quoted in prose are still split: a MUST in any of them makes the
+# verdict stricter, while posted findings still come from the last block.
+split_findings_blocks() {
+  local reply="$1" dir="$2"
+  mkdir -p "$dir"
+  awk -v dir="$dir" "${fence_awk}"'
+    {
+      if (open) {
+        if (/^-->[[:space:]]*$/) {
+          open = 0
+          count++
+          out = dir "/block-" count ".json"
+          for (i = 1; i <= n; i++) printf "%s\n", lines[i] > out
+          close(out)
+          next
+        }
+        lines[++n] = $0
+        next
+      }
+      p = fence_parse($0)
+      if (p != "") {
+        split(p, fp, SUBSEP)
+        if (!fenced) { fenced = 1; fence_char = fp[1]; fence_run = fp[2]; next }
+        if (fp[1] == fence_char && fp[2] >= fence_run && fp[3] == 0) {
+          fenced = 0; fence_char = ""; fence_run = 0; next
+        }
+        next
+      }
+      if (fenced) next
+      if (/^<!-- opencode-findings-json[[:space:]]*$/) {
+        open = 1; n = 0; next
+      }
     }
-    open { lines[++n] = $0 }
-
-    END {
-      printf "%s", last
-      exit !found
-    }
-  '
+    END { printf "%s\n", count + 0 > (dir "/count") }
+  ' "$reply"
 }
 
 # Writes the findings of the reply's last closed findings block to
@@ -156,13 +209,19 @@ findings_block() {
 # The block is the only source of findings. Returns 1, naming the problem, when it
 # is missing or its JSON is invalid.
 extract_findings() {
-  local work="$1"
+  local work="$1" block_count
 
-  if ! findings_block < "$work/reply" > "$work/findings-block"; then
+  split_findings_blocks "$work/reply" "$work/blocks"
+
+  block_count=$(cat -- "$work/blocks/count") || return 2
+  if [ "$block_count" -eq 0 ]; then
     printf 'ERROR: review reply has no closed %s block\n' \
       '<!-- opencode-findings-json ... -->' >&2
     return 1
   fi
+  printf '%s\n' "$block_count" > "$work/block-count"
+
+  cp "$work/blocks/block-$block_count.json" "$work/findings-block"
 
   if ! validate_findings < "$work/findings-block" > "$work/findings.json" \
     2> "$work/findings.err"; then
@@ -513,7 +572,8 @@ minimize_old_reviews() {
 # missing or invalid findings block, or no review marker. Returns 2 for other
 # failures, such as an errored run.
 validate_reply() {
-  local events="$1" work="$2" verdict model_verdict
+  local events="$1" work="$2" verdict model_verdict first_line
+  local block_count block_first blocks_disagree block_i block_verdict
 
   reply_text "$events" > "$work/reply" || return 2
 
@@ -525,8 +585,9 @@ validate_reply() {
 
   extract_findings "$work" || return $?
 
-  if ! grep -qF -- "$review_marker" "$work/reply"; then
-    printf 'ERROR: review reply has no %s marker\n' "$review_marker" >&2
+  first_line=$(awk 'NR == 1 { line = $0; sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line); print line; exit }' "$work/reply")
+  if [ "$first_line" != "$review_marker" ]; then
+    printf 'ERROR: review reply line 1 is not %s\n' "$review_marker" >&2
     return 1
   fi
 
@@ -536,13 +597,45 @@ validate_reply() {
   ' "$work/findings.json") || return 2
 
   model_verdict=$(verdict_line < "$work/reply") || return 2
-  if [ -n "$model_verdict" ] && [ "$model_verdict" != "$verdict" ]; then
+  if [ "$model_verdict" = '**Verdict: FIX FIRST**' ] && \
+     [ "$verdict" != '**Verdict: FIX FIRST**' ]; then
+    printf 'WARNING: findings say %s but the review says FIX FIRST; using FIX FIRST\n' \
+      "$verdict" >&2
+    verdict='**Verdict: FIX FIRST**'
+  elif [ -n "$model_verdict" ] && [ "$model_verdict" != "$verdict" ]; then
     printf 'WARNING: verdict %s disagrees with the findings JSON; using %s\n' \
       "$model_verdict" "$verdict" >&2
   fi
 
+  block_count=$(cat -- "$work/block-count") || return 2
+  block_first=''
+  blocks_disagree=0
+  block_i=1
+  while [ "$block_i" -le "$block_count" ]; do
+    block_verdict=$(jq -r '
+      if any(.[]; .severity == "MUST") then "**Verdict: FIX FIRST**"
+      else "**Verdict: MERGE AS IS**" end
+    ' "$work/blocks/block-$block_i.json" 2> /dev/null || :)
+    case "$block_verdict" in
+      '**Verdict: FIX FIRST**') verdict='**Verdict: FIX FIRST**' ;;
+      '**Verdict: MERGE AS IS**') ;;
+    esac
+    if [ -n "$block_verdict" ]; then
+      if [ -z "$block_first" ]; then
+        block_first="$block_verdict"
+      elif [ "$block_verdict" != "$block_first" ]; then
+        blocks_disagree=1
+      fi
+    fi
+    block_i=$((block_i + 1))
+  done
+
   printf '%s\n' "$verdict" > "$work/verdict" || return 2
   summary_text "$model_verdict" < "$work/reply" > "$work/summary" || return 2
+  if [ "$blocks_disagree" -eq 1 ]; then
+    printf 'Note: the reply had several findings blocks; the strictest verdict was applied.\n' \
+      >> "$work/summary" || return 2
+  fi
 }
 
 # The repair turn spells out the whole reply shape, ending with the closed findings
