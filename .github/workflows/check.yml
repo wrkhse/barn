@@ -50,6 +50,9 @@ jobs:
       - name: Test review bootstrap fail-closed
         shell: bash
         run: bash .github/scripts/test-review-bootstrap.sh
+      - name: Test review input guard
+        shell: bash
+        run: bash .github/scripts/test-review-input-guard.sh
 
   clippy:
     needs: [fmt]
@@ -475,8 +478,8 @@ jobs:
   review:
     needs: [fmt, clippy, test, msrv, deny, docs, mutants]
     if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      always() &&
+      github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -494,6 +497,8 @@ jobs:
     permissions:
       id-token: write
       contents: read
+      # Reading commit check-runs to carry forward a verdict needs checks: read.
+      checks: read
       # Commenting and reacting on a pull request needs pull-requests: write.
       pull-requests: write
       issues: write
@@ -520,6 +525,7 @@ jobs:
           # the others already exist in base. The loop below names an
           # error for an allowlisted file absent from base and not added.
           for f in \
+            .github/scripts/guard-review-inputs.sh \
             .github/scripts/review-prompt.txt \
             .github/scripts/enforce-review-verdict.sh \
             .github/scripts/enforce-review-verdict.jq \
@@ -538,6 +544,17 @@ jobs:
             fi
           done
           git status --short -- .github/scripts
+      - name: Require successful dependencies
+        id: guard
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: bash .github/scripts/guard-review-inputs.sh
       - name: Fetch PR metadata
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -656,7 +673,7 @@ jobs:
       - name: Review (fallback)
         id: review_fallback
         if: >-
-          ${{ always() && steps.carry_forward.outputs.carried != 'true' &&
+          ${{ always() && steps.guard.outputs.allowed == 'true' && steps.carry_forward.outputs.carried != 'true' &&
           (steps.review_primary.outcome != 'success' ||
            steps.review_primary.outputs.failed == 'true') }}
         timeout-minutes: 8
@@ -683,7 +700,7 @@ jobs:
       - name: Post review
         id: post_review
         if: >-
-          ${{ always() && steps.carry_forward.outputs.carried != 'true' &&
+          ${{ always() && steps.guard.outputs.allowed == 'true' && steps.carry_forward.outputs.carried != 'true' &&
           ((steps.review_primary.outcome == 'success' &&
             steps.review_primary.outputs.failed == 'false') ||
            (steps.review_fallback.outcome == 'success' &&
@@ -705,7 +722,7 @@ jobs:
       # verdict for a docs-only PR let the review job pass.
       - name: Enforce posted review verdict
         if: >-
-          always() && (steps.carry_forward.outputs.carried == 'true' || steps.post_review.outcome == 'success')
+          always() && steps.guard.outputs.allowed == 'true' && (steps.carry_forward.outputs.carried == 'true' || steps.post_review.outcome == 'success')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -715,7 +732,7 @@ jobs:
         run: bash .github/scripts/enforce-review-verdict.sh
       - name: Require a fresh posted review
         if: >-
-          always() && steps.carry_forward.outputs.carried != 'true' && steps.post_review.outcome != 'success'
+          always() && steps.guard.outputs.allowed == 'true' && steps.carry_forward.outputs.carried != 'true' && steps.post_review.outcome != 'success'
         shell: bash
         run: |
           set -euo pipefail

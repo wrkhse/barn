@@ -47,7 +47,7 @@ bash "$check" "$good" 0 "$model" > "$tmp/good.out" 2>&1
 } > "$tmp/expected.out"
 diff -u "$tmp/expected.out" "$tmp/good.out" > /dev/null || {
   printf 'FAIL: good stream telemetry did not match exactly\n' >&2
-  diff -u "$tmp/expected.out" "$tmp/good.out" >&2 || true
+  diff -u "$tmp/expected.out" "$tmp/good.out" >&2
   exit 1
 }
 printf 'ok: good stream exits 0 with exact counts-only telemetry\n'
