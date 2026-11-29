@@ -480,8 +480,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      PRIMARY_MODEL: opencode/deepseek-v4.1-flash-free
-      REVIEW_FALLBACK_MODEL: opencode-go/hy4-flash-free
+      PRIMARY_MODEL: opencode-go/hy4-flash-free
+      REVIEW_FALLBACK_MODEL: opencode/deepseek-v4.1-flash-free
       REVIEW_TIMEOUT_SEC: 420
       # Nobody answers prompts in CI, so nothing may ask. The reviewer only
       # reads files in the checkout: no shell, no edits, no web.
