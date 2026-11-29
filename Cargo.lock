@@ -74,6 +74,7 @@ dependencies = [
  "barn-exec",
  "barn-luau-stall",
  "barn-stall",
+ "barn-test-support",
  "clap",
  "nono",
  "serde_json",
@@ -119,6 +120,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "barn-test-support"
+version = "0.1.0"
 
 [[package]]
 name = "base64"

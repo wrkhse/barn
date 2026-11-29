@@ -1,5 +1,3 @@
-#![cfg(feature = "test-fixtures")]
-
 //! The non-Debian loader grant, proved in the real sandbox. These tests start
 //! and exec processes, so they run in CI only; without `CI` set they return at
 //! once (AGENTS.md keeps process tests off the owner's Mac).
@@ -14,8 +12,8 @@ use std::time::Duration;
 
 use barn::Grant;
 use barn::supervisor::{StallSpec, Supervisor};
-use barn::test_support::ScratchRoot;
 use barn_stall::protocol::method;
+use barn_test_support::ScratchRoot;
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncWriteExt;

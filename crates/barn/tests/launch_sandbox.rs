@@ -1,5 +1,3 @@
-#![cfg(feature = "test-fixtures")]
-
 //! A real `barn stall start`, through the sandbox and the host socket. Like
 //! exit.rs this runs in CI only: AGENTS.md forbids starting, signalling or
 //! killing a process on the owner's Mac. Without `CI` it returns at once.
@@ -18,8 +16,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use barn::test_support::ScratchRoot;
 use barn_stall::protocol::{HostStartParams, PROTOCOL_VERSION, method};
+use barn_test_support::ScratchRoot;
 use serde_json::{Value, json};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);

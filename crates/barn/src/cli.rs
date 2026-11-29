@@ -915,7 +915,7 @@ mod tests {
     };
     use crate::supervisor::SOCKET_PATH_MAX;
     use crate::supervisor::spawn_stall_reader;
-    use crate::test_support::ScratchRoot;
+    use barn_test_support::ScratchRoot;
 
     fn short_root(label: &str) -> ScratchRoot {
         ScratchRoot::new(label).expect("a scratch root")

@@ -515,7 +515,7 @@ pub enum SupervisorError {
         source: io::Error,
     },
     /// A socket path cannot exceed the platform's `sun_path` capacity.
-    #[error("socket path is {len} bytes, over the {max}-byte limit: {path}")]
+    #[error("socket path is {len} bytes, over the {max}-byte limit: {}", path.display())]
     SocketPathTooLong {
         /// The path that exceeds the limit.
         path: PathBuf,
@@ -2224,6 +2224,12 @@ fn case_variant(dir: &Path, name: &str) -> Result<bool> {
 }
 
 fn run_paths(state_dir: &Path, name: &str) -> Result<(RunDir, String)> {
+    let resolved = state_dir
+        .canonicalize()
+        .unwrap_or_else(|_| state_dir.to_path_buf());
+    let socket = resolved.join("run").join(name).join(SOCKET_FILE);
+    check_socket_path(&socket)?;
+
     io_at(
         "creating barn state root",
         DirBuilder::new()
@@ -2425,7 +2431,7 @@ mod tests {
     use std::task::{Context, Poll};
 
     use super::*;
-    use crate::test_support::ScratchRoot;
+    use barn_test_support::ScratchRoot;
 
     #[tokio::test]
     async fn a_buffered_second_line_survives_the_read_half_split() {

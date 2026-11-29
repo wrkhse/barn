@@ -23,6 +23,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
+[dev-dependencies]
+barn-test-support = { path = "../barn-test-support" }
+
 [[bin]]
 name = "barn"
 path = "src/main.rs"

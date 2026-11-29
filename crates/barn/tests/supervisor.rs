@@ -1,5 +1,3 @@
-#![cfg(feature = "test-fixtures")]
-
 //! Restart, health and run root decisions. The process fixture runs in CI only.
 
 use std::collections::BTreeMap;
@@ -17,9 +15,9 @@ use barn::supervisor::{HostDeny, HostEndpoint, RunningStall};
 use barn::supervisor::{RestartDecision, RestartOutcome, RestartPolicy};
 use barn::supervisor::{StallSpec, Supervisor, SupervisorError, split_stall_reader};
 use barn::supervisor::{broker_stall_control, stall_control_reply, stall_control_request};
-use barn::test_support::ScratchRoot;
 use barn_stall::Job;
 use barn_stall::protocol::{deny, method};
+use barn_test_support::ScratchRoot;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use tokio::io::BufReader as AsyncBufReader;
@@ -62,6 +60,12 @@ impl Scratch {
             .start(spec)
             .await
             .err()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(self.state(), fs::Permissions::from_mode(0o700));
     }
 }
 
