@@ -63,7 +63,7 @@ fn must_res<T, E>(value: Result<T, E>, what: &str) -> T {
 impl Launch {
     fn new() -> io::Result<Self> {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = ScratchRoot::new("launch").expect("a scratch root");
+        let dir = ScratchRoot::new("launch")?;
         let plugin = dir.join(format!("plugin-{n}").as_str());
         let state = dir.join("state");
         fs::create_dir_all(&plugin)?;

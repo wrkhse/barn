@@ -32,7 +32,7 @@ struct Scratch {
 
 impl Scratch {
     fn new() -> io::Result<Self> {
-        let dir = ScratchRoot::new("supervisor").expect("a scratch root");
+        let dir = ScratchRoot::new("supervisor")?;
         fs::create_dir_all(dir.join("state"))?;
         fs::write(dir.join("stall"), b"")?;
 

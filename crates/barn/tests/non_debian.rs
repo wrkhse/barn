@@ -39,7 +39,7 @@ struct Scratch(ScratchRoot);
 
 impl Scratch {
     fn new() -> io::Result<Self> {
-        let dir = ScratchRoot::new("nonddebian").expect("a scratch root");
+        let dir = ScratchRoot::new("nonddebian")?;
         fs::create_dir_all(dir.join("state"))?;
 
         Ok(Self(dir))
