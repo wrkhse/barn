@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use barn::Grant;
 use barn::supervisor::{StallSpec, Supervisor};
+use barn::test_support::ScratchRoot;
 use barn_stall::protocol::method;
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
@@ -34,18 +35,11 @@ fn in_ci() -> bool {
 }
 
 /// A scratch folder with a state root, removed on drop.
-struct Scratch(PathBuf);
+struct Scratch(ScratchRoot);
 
 impl Scratch {
     fn new() -> io::Result<Self> {
-        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from("/tmp").join(format!(
-            "barn-nonddebian-{}-{:06}",
-            std::process::id(),
-            seq % 1_000_000
-        ));
-
-        let _ = fs::remove_dir_all(&dir);
+        let dir = ScratchRoot::new("nonddebian").expect("a scratch root");
         fs::create_dir_all(dir.join("state"))?;
 
         Ok(Self(dir))
@@ -53,12 +47,6 @@ impl Scratch {
 
     fn state(&self) -> PathBuf {
         self.0.join("state")
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

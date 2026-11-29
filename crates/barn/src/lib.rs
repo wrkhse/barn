@@ -10,6 +10,9 @@ pub mod cli;
 pub mod policy;
 pub mod supervisor;
 
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod test_support;
+
 #[cfg(feature = "cli")]
 pub use cli::{Cli, CliCommand, StallsCommand};
 pub use policy::{Grant, PolicyError};

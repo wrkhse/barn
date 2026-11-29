@@ -20,8 +20,9 @@ use tokio::time::timeout;
 
 use crate::Grant;
 use crate::supervisor::{
-    HostDeny, HostEndpoint, RunningStall, StallEvent, StallReceiver, StallSpec, StallWriter,
-    Supervisor, SupervisorError, split_stall_reader, stall_control_request,
+    HostDeny, HostEndpoint, RunningStall, SOCKET_FILE, SOCKET_PATH_MAX, StallEvent, StallReceiver,
+    StallSpec, StallWriter, Supervisor, SupervisorError, check_socket_path, split_stall_reader,
+    stall_control_request,
 };
 
 /// How long a stall may take to connect back after the endpoint is written.
@@ -290,11 +291,8 @@ impl StartError {
 
     /// The reason written to the launch line, with detail when the socket path is too long.
     fn reason_detail(&self) -> String {
-        if let Self::Supervisor(SupervisorError::SocketPathTooLong { path, len, max }) = self {
-            return format!(
-                "socket path is {len} bytes, over the {max}-byte limit: {}",
-                path.display()
-            );
+        if let Self::Supervisor(error @ SupervisorError::SocketPathTooLong { .. }) = self {
+            return error.to_string();
         }
         self.reason().to_owned()
     }
@@ -707,6 +705,9 @@ fn prepare_launch(
 ) -> Result<Launch, StartError> {
     let stall = stall_spec(plugin, program)?;
 
+    let socket = state_dir.join("run").join(&stall.name).join(SOCKET_FILE);
+    check_socket_path(&socket).map_err(StartError::from)?;
+
     if run_dir_is_live(&state_dir.join("run").join(&stall.name))? {
         return Err(StartError::RunDirInUse);
     }
@@ -899,24 +900,19 @@ mod tests {
 
     use super::{
         Cli, CliCommand, DRAIN_DEADLINE_MS, DRAIN_MARGIN_MS, DRAIN_WAIT_TIMEOUT, Grant, HostDeny,
-        HostEndpoint, MAX_LAUNCH_LINE_BYTES, StallCommand, StallEvent, StallReceiver, StallSpec,
-        StallWriter, StallsCommand, StartError, StartFailure, Supervisor, SupervisorError,
-        drain_reply, drain_stall, endpoint_line, error_line, helper_from, idle_event_failure,
-        is_drain_reply, locked_run_dir, opened_run_dir, parked_event_failure, prepare_launch,
-        report_failure, runtime_from, stall_died, stall_spec, start, start_async, state_dir,
-        state_dir_from, write_endpoint, write_endpoint_to, write_line,
+        HostEndpoint, MAX_LAUNCH_LINE_BYTES, SOCKET_FILE, SOCKET_PATH_MAX, StallCommand,
+        StallEvent, StallReceiver, StallSpec, StallWriter, StallsCommand, StartError, StartFailure,
+        Supervisor, SupervisorError, drain_reply, drain_stall, endpoint_line, error_line,
+        helper_from, idle_event_failure, is_drain_reply, locked_run_dir, opened_run_dir,
+        parked_event_failure, prepare_launch, report_failure, runtime_from, stall_died, stall_spec,
+        start, start_async, state_dir, state_dir_from, write_endpoint, write_endpoint_to,
+        write_line,
     };
     use crate::supervisor::spawn_stall_reader;
+    use crate::test_support::ScratchRoot;
 
-    fn short_root(label: &str) -> PathBuf {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        PathBuf::from("/tmp").join(format!(
-            "bt-{label}-{:06}-{:06}",
-            std::process::id() % 1_000_000,
-            n % 1_000_000
-        ))
+    fn short_root(label: &str) -> ScratchRoot {
+        ScratchRoot::new(label).expect("a scratch root")
     }
 
     /// A sink that writes a prefix, then fails, to model a broken stdout.
@@ -1083,7 +1079,7 @@ mod tests {
 
     #[test]
     fn a_live_run_directory_refuses_a_second_start() {
-        let root = std::env::temp_dir().join(format!("barn-cli-{}-live", std::process::id()));
+        let root = short_root("live");
         let run_dir = root.join("run").join("sourcefed");
         fs::create_dir_all(&run_dir).expect("a live run directory");
         let plugin = root.join("plugin").join("sourcefed");
@@ -1096,7 +1092,7 @@ mod tests {
             Path::new("/usr/local/bin/barn-luau-stall"),
             4321,
             PathBuf::from("/usr/local/bin/barn-exec"),
-            root.clone(),
+            root.path().to_path_buf(),
         );
 
         assert_eq!(
@@ -1104,12 +1100,11 @@ mod tests {
             Some("stall run directory in use")
         );
         drop(lock);
-        fs::remove_dir_all(&root).expect("cleanup");
     }
 
     #[test]
     fn a_stale_run_directory_does_not_block_a_start() {
-        let root = std::env::temp_dir().join(format!("barn-cli-{}-stale", std::process::id()));
+        let root = short_root("stale");
         let run_dir = root.join("run").join("sourcefed");
         fs::create_dir_all(&run_dir).expect("an unlocked stale run directory");
         let plugin = root.join("plugin").join("sourcefed");
@@ -1120,17 +1115,16 @@ mod tests {
             Path::new("/usr/local/bin/barn-luau-stall"),
             4321,
             PathBuf::from("/usr/local/bin/barn-exec"),
-            root.clone(),
+            root.path().to_path_buf(),
         )
         .expect("an unlocked stale run directory must not block a start");
 
         assert_eq!(launch.stall.name, "sourcefed");
-        fs::remove_dir_all(&root).expect("cleanup");
     }
 
     #[test]
     fn a_missing_run_directory_does_not_block_a_start() {
-        let root = std::env::temp_dir().join(format!("barn-cli-{}-missing", std::process::id()));
+        let root = short_root("missing");
         let plugin = root.join("plugin").join("sourcefed");
         fs::create_dir_all(&plugin).expect("a plugin folder");
 
@@ -1139,12 +1133,36 @@ mod tests {
             Path::new("/usr/local/bin/barn-luau-stall"),
             4321,
             PathBuf::from("/usr/local/bin/barn-exec"),
-            root.clone(),
+            root.path().to_path_buf(),
         )
         .expect("a missing run directory must not block a start");
 
         assert_eq!(launch.stall.name, "sourcefed");
-        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn a_long_state_dir_fails_before_launch_with_the_named_error() {
+        let plugin_root = short_root("long-state");
+        let plugin = plugin_root.join("stall");
+        fs::create_dir_all(&plugin).expect("a plugin folder");
+        let state_dir = PathBuf::from("/p").join("a".repeat(100));
+        let socket = state_dir.join("run").join("stall").join(SOCKET_FILE);
+        let expected = format!(
+            "socket path is {} bytes, over the {}-byte limit: {}",
+            socket.as_os_str().len(),
+            SOCKET_PATH_MAX,
+            socket.display()
+        );
+
+        let error = prepare_launch(
+            &plugin,
+            Path::new("/usr/bin/true"),
+            4321,
+            PathBuf::from("/usr/bin/true"),
+            state_dir,
+        )
+        .expect_err("an over-long state directory is refused");
+        assert_eq!(error.to_string(), expected);
     }
 
     #[test]
@@ -1881,7 +1899,6 @@ mod tests {
 
         let root = short_root("host");
         let helper = root.join("fixture-exec");
-        fs::create_dir_all(&root).expect("a scratch state root");
         fs::write(&helper, "#!/bin/sh\nshift\nexec \"$@\"\n").expect("a helper script");
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).expect("helper mode");
 
@@ -1921,7 +1938,6 @@ mod tests {
             denied,
             Err(SupervisorError::HostDenied(HostDeny::ClosedSocket))
         ));
-        fs::remove_dir_all(&root).expect("cleanup");
     }
 
     #[tokio::test]
@@ -2030,7 +2046,6 @@ mod tests {
 
         let root = short_root("drain");
         let helper = root.join("fixture-exec");
-        fs::create_dir_all(&root).expect("a scratch state root");
         fs::write(&helper, "#!/bin/sh\nshift\nexec \"$@\"\n").expect("a helper script");
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).expect("helper mode");
 
@@ -2061,7 +2076,6 @@ mod tests {
         .expect("the drain finished within the deadline");
 
         assert!(matches!(outcome, Err(StartError::DrainFailed)));
-        fs::remove_dir_all(&root).expect("cleanup");
     }
 
     #[tokio::test]
@@ -2073,7 +2087,6 @@ mod tests {
 
         let root = short_root("exit");
         let helper = root.join("fixture-exec");
-        fs::create_dir_all(&root).expect("a scratch state root");
         fs::write(&helper, "#!/bin/sh\nshift\nexit 1\n").expect("a helper script");
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).expect("helper mode");
 
@@ -2121,7 +2134,6 @@ mod tests {
         .expect("the drain exchange finished within the deadline");
 
         assert!(matches!(outcome, Err(StartError::DrainFailed)));
-        fs::remove_dir_all(&root).expect("cleanup");
     }
 
     #[test]

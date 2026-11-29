@@ -2,9 +2,12 @@
 //! process, no real listener and no spawned binary.
 
 use std::collections::BTreeMap;
+use std::fs::{self, DirBuilder};
 use std::io;
+use std::io::ErrorKind;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use barn_luau::{Capabilities, Limits, Sandbox};
 use barn_luau_stall::bridge::real_clock;
@@ -33,10 +36,9 @@ const DRAIN_CALL_MS: u64 = 2000;
 /// Short enough that an unbounded loop reaches the engine's deadline limit.
 const LIMIT_CALL_MS: u64 = 100;
 const WAIT: Duration = Duration::from_secs(2);
+const MAX_ATTEMPTS: u32 = 16;
 
 type BoxError = Box<dyn std::error::Error>;
-
-static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// The plugin answers every framed request in the shared fixture with the
 /// fixture reply. The engine sees the call's input as the hook payload and
@@ -137,31 +139,57 @@ fn control_hook(id: u64) -> String {
     .to_string()
 }
 
-struct PluginFolder(PathBuf);
+/// A scratch root created with exclusive, bounded retries and cleaned up on drop.
+struct ScratchRoot {
+    path: PathBuf,
+}
 
-impl PluginFolder {
-    fn new() -> Result<Self, io::Error> {
-        let root = PathBuf::from("/tmp").join(format!(
-            "barn-luau-stall-{:06}-{:06}",
-            std::process::id() % 1_000_000,
-            NEXT.fetch_add(1, Ordering::Relaxed) % 1_000_000
-        ));
-        std::fs::create_dir_all(&root)?;
-        Ok(Self(root))
-    }
-
-    fn write(&self, name: &str, body: &str) -> Result<(), io::Error> {
-        std::fs::write(self.0.join(name), body)
+impl ScratchRoot {
+    fn new(label: &str) -> io::Result<Self> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let pid = std::process::id() % 10_000_000;
+        for attempt in 0..MAX_ATTEMPTS {
+            let counter = NEXT.fetch_add(1, Ordering::Relaxed) % 10_000_000;
+            let path =
+                PathBuf::from("/tmp").join(format!("{label}-{pid:07}-{counter:07}-{attempt}"));
+            match DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            "no free scratch root",
+        ))
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 }
 
-impl Drop for PluginFolder {
+impl Drop for ScratchRoot {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct PluginFolder(ScratchRoot);
+
+impl PluginFolder {
+    fn new() -> Result<Self, io::Error> {
+        Ok(Self(
+            ScratchRoot::new("barn-luau-stall").expect("a scratch root"),
+        ))
+    }
+
+    fn write(&self, name: &str, body: &str) -> Result<(), io::Error> {
+        std::fs::write(self.0.path().join(name), body)
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 

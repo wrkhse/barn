@@ -7,7 +7,6 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use barn::Grant;
@@ -16,6 +15,7 @@ use barn::supervisor::{HostDeny, HostEndpoint, RunningStall};
 use barn::supervisor::{RestartDecision, RestartOutcome, RestartPolicy};
 use barn::supervisor::{StallSpec, Supervisor, SupervisorError, split_stall_reader};
 use barn::supervisor::{broker_stall_control, stall_control_reply, stall_control_request};
+use barn::test_support::ScratchRoot;
 use barn_stall::Job;
 use barn_stall::protocol::{deny, method};
 use serde_json::{Value, json};
@@ -25,24 +25,14 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream as AsyncUnixStream;
 use tokio::time::timeout;
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
-
 /// A scratch folder holding a state root and a granted program, removed on drop.
 struct Scratch {
-    dir: PathBuf,
+    dir: ScratchRoot,
 }
 
 impl Scratch {
     fn new() -> io::Result<Self> {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let base = PathBuf::from("/tmp");
-        let dir = base.join(format!(
-            "barn-supervisor-{}-{:06}",
-            std::process::id(),
-            n % 1_000_000
-        ));
-
-        let _ = fs::remove_dir_all(&dir);
+        let dir = ScratchRoot::new("supervisor").expect("a scratch root");
         fs::create_dir_all(dir.join("state"))?;
         fs::write(dir.join("stall"), b"")?;
 
@@ -70,13 +60,6 @@ impl Scratch {
             .start(spec)
             .await
             .err()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::set_permissions(self.state(), fs::Permissions::from_mode(0o700));
-        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
