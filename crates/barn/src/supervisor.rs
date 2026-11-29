@@ -4759,7 +4759,12 @@ mod tests {
         let mut spec = PrepareFixture::spec();
         spec.name = "n".repeat(200);
 
-        let socket = fixture.0.join("run").join(&spec.name).join(SOCKET_FILE);
+        let root = fixture
+            .0
+            .path()
+            .canonicalize()
+            .expect("canonical scratch root");
+        let socket = root.join("run").join(&spec.name).join(SOCKET_FILE);
         let max = if cfg!(target_os = "macos") { 103 } else { 107 };
         let expected = format!(
             "socket path is {} bytes, over the {max}-byte limit: {}",
