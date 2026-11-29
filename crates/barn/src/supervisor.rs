@@ -56,8 +56,12 @@ const PRIVATE_DIR: u32 = 0o700;
 const PRIVATE_FILE: u32 = 0o600;
 pub(crate) const SOCKET_FILE: &str = "proto.sock";
 const HOST_SOCKET_FILE: &str = "host.sock";
-/// The usable bytes of Unix `sun_path` (104/108 including the terminating NUL).
-pub(crate) const SOCKET_PATH_MAX: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+/// Usable `sun_path` bytes, excluding the terminating NUL. Linux has 108.
+#[cfg(target_os = "linux")]
+pub(crate) const SOCKET_PATH_MAX: usize = 107;
+/// macOS and the BSDs have 104; other Unixes get the conservative 103.
+#[cfg(not(target_os = "linux"))]
+pub(crate) const SOCKET_PATH_MAX: usize = 103;
 const POLICY_FILE: &str = "policy.json";
 /// The shell shim; a grant that lets a stall execute it gets `SHELL_GRANTS`.
 const SHELL_SHIM: &str = "/bin/sh";
@@ -4765,10 +4769,10 @@ mod tests {
             .canonicalize()
             .expect("canonical scratch root");
         let socket = root.join("run").join(&spec.name).join(SOCKET_FILE);
-        let max = if cfg!(target_os = "macos") { 103 } else { 107 };
         let expected = format!(
-            "socket path is {} bytes, over the {max}-byte limit: {}",
+            "socket path is {} bytes, over the {}-byte limit: {}",
             socket.as_os_str().len(),
+            SOCKET_PATH_MAX,
             socket.display()
         );
 

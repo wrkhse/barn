@@ -1,3 +1,5 @@
+#![cfg(feature = "test-fixtures")]
+
 //! The non-Debian loader grant, proved in the real sandbox. These tests start
 //! and exec processes, so they run in CI only; without `CI` set they return at
 //! once (AGENTS.md keeps process tests off the owner's Mac).
@@ -39,6 +41,7 @@ struct Scratch(ScratchRoot);
 
 impl Scratch {
     fn new() -> io::Result<Self> {
+        NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = ScratchRoot::new("nonddebian")?;
         fs::create_dir_all(dir.join("state"))?;
 

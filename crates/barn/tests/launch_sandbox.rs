@@ -1,3 +1,5 @@
+#![cfg(feature = "test-fixtures")]
+
 //! A real `barn stall start`, through the sandbox and the host socket. Like
 //! exit.rs this runs in CI only: AGENTS.md forbids starting, signalling or
 //! killing a process on the owner's Mac. Without `CI` it returns at once.

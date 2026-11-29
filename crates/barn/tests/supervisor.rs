@@ -1,3 +1,5 @@
+#![cfg(feature = "test-fixtures")]
+
 //! Restart, health and run root decisions. The process fixture runs in CI only.
 
 use std::collections::BTreeMap;

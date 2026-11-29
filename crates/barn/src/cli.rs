@@ -705,7 +705,13 @@ fn prepare_launch(
 ) -> Result<Launch, StartError> {
     let stall = stall_spec(plugin, program)?;
 
-    let socket = state_dir.join("run").join(&stall.name).join(SOCKET_FILE);
+    let resolved_state = state_dir
+        .canonicalize()
+        .unwrap_or_else(|_| state_dir.clone());
+    let socket = resolved_state
+        .join("run")
+        .join(&stall.name)
+        .join(SOCKET_FILE);
     check_socket_path(&socket).map_err(StartError::from)?;
 
     if run_dir_is_live(&state_dir.join("run").join(&stall.name))? {
