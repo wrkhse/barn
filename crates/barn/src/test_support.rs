@@ -2,6 +2,7 @@
 //!
 //! Each root is short enough for macOS `sun_path` even under a deep checkout,
 //! is created exclusively, and is removed when the guard drops.
+//! The guard stores the canonical path so `/tmp` resolves correctly on macOS.
 
 use std::fs::{self, DirBuilder};
 use std::io::{self, ErrorKind};
@@ -30,7 +31,13 @@ impl ScratchRoot {
             let path =
                 PathBuf::from("/tmp").join(format!("bt-{label}-{pid:07}-{counter:07}-{attempt}"));
             match DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Ok(Self { path }),
+                Ok(()) => match fs::canonicalize(&path) {
+                    Ok(canonical) => return Ok(Self { path: canonical }),
+                    Err(error) => {
+                        let _ = fs::remove_dir_all(&path);
+                        return Err(error);
+                    }
+                },
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
