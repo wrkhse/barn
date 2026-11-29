@@ -42,7 +42,10 @@ fi
 
 # The allowlist is repo-specific; read it from the shipped bootstrap step so
 # the fixtures model this repo exactly.
-mapfile -t allowlist < <(awk '
+allowlist=()
+while IFS= read -r entry; do
+  allowlist+=("$entry")
+done < <(awk '
   /^for f in \\/ { in_list = 1; next }
   in_list && /^do$/ { exit }
   in_list {
@@ -118,7 +121,7 @@ make_repo() {
         allowlisted "$name" || continue ;;
     esac
     [ "$name" != "$drop" ] || continue
-    cp -- "$script" "$dir/.github/scripts/"
+    cp "$script" "$dir/.github/scripts/"
   done
   printf 'base\n' > "$dir/.github/scripts/review-prompt.txt"
   printf 'base\n' > "$dir/.github/scripts/$nonallow"
@@ -186,7 +189,7 @@ printf 'ok: an allowlisted base-absent non-A file fails closed\n'
 # the thing under test.
 no_review="$tmp/no-review"
 mkdir -p "$no_review/.github/workflows" "$no_review/.github/scripts"
-cp -- "$root/.github/scripts/test-review-bootstrap.sh" "$no_review/.github/scripts/"
+cp "$root/.github/scripts/test-review-bootstrap.sh" "$no_review/.github/scripts/"
 printf 'jobs:\n  other:\n    runs-on: ubuntu-latest\n' \
   > "$no_review/.github/workflows/check.yml"
 no_review_status=0
@@ -206,7 +209,7 @@ printf 'ok: no review workflow fails closed\n'
 
 two_review="$tmp/two-review"
 mkdir -p "$two_review/.github/workflows" "$two_review/.github/scripts"
-cp -- "$root/.github/scripts/test-review-bootstrap.sh" "$two_review/.github/scripts/"
+cp "$root/.github/scripts/test-review-bootstrap.sh" "$two_review/.github/scripts/"
 printf 'jobs:\n  review:\n    runs-on: ubuntu-latest\n' \
   > "$two_review/.github/workflows/check.yml"
 printf 'jobs:\n  review:\n    runs-on: ubuntu-latest\n' \
