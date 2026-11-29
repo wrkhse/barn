@@ -238,6 +238,18 @@ if [ -n "$core_line" ] && [ "$core_line" -le "$guard_line" ]; then
 fi
 printf 'ok: guard runs before core gates (when present) and Fetch PR metadata\n'
 
+guard_id=$(awk '
+  index($0, "- name: Require successful dependencies") { in_guard = 1; next }
+  in_guard && /^      - / { exit }
+  in_guard && /^        id: guard$/ { found = 1 }
+  END { print found ? "guard" : "" }
+' "$block")
+if [ "$guard_id" != guard ]; then
+  printf 'FAIL: guard step is missing id: guard\n' >&2
+  exit 1
+fi
+printf 'ok: guard step has id: guard\n'
+
 # The guard itself must come from the base, never from the PR under review.
 if ! grep -qF '            .github/scripts/guard-review-inputs.sh \' "$block"; then
   printf 'FAIL: guard script is not in the base-script pin allowlist\n' >&2
@@ -252,12 +264,13 @@ if [ "$gate_count" -lt 4 ]; then
   exit 1
 fi
 
-# Every step that runs under always() needs the gate on its own if: block,
+# Every failure-tolerant step needs the gate on its own if: block,
 # whether that if: is a single line or a folded (if: >-) scalar.
 bad_steps=$(awk -v needle="$gate" '
   function flush() {
     if (name == "") return
-    if (index(if_text, "always()") && !index(if_text, needle)) print name
+    tolerant = index(if_text, "always()") || index(if_text, "!cancelled()") || index(if_text, "success() || failure()") || index(if_text, "failure()")
+    if (tolerant && !index(if_text, needle)) print name
     name = ""
   }
   /^      - / {
