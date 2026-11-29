@@ -1477,9 +1477,7 @@ mod tests {
 
         assert_eq!(
             stdout,
-            format!(
-                "{\"protocol\":1,\"error\":\"socket path is 104 bytes, over the 103-byte limit: /tmp/over-long.sock\"}\n"
-            )
+            "{\"protocol\":1,\"error\":\"socket path is 104 bytes, over the 103-byte limit: /tmp/over-long.sock\"}\n"
         );
         assert_eq!(
             stderr,
