@@ -53,6 +53,8 @@ jobs:
       - name: Test review input guard
         shell: bash
         run: bash .github/scripts/test-review-input-guard.sh
+      - name: PROOF make fmt red
+        run: exit 1
 
   clippy:
     needs: [fmt]
