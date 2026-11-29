@@ -179,9 +179,7 @@ struct PluginFolder(ScratchRoot);
 
 impl PluginFolder {
     fn new() -> Result<Self, io::Error> {
-        Ok(Self(
-            ScratchRoot::new("barn-luau-stall").expect("a scratch root"),
-        ))
+        Ok(Self(ScratchRoot::new("barn-luau-stall")?))
     }
 
     fn write(&self, name: &str, body: &str) -> Result<(), io::Error> {
