@@ -4716,6 +4716,24 @@ mod tests {
     }
 
     #[test]
+    fn a_socket_path_over_sun_len_is_refused_with_a_named_error() {
+        let fixture = PrepareFixture::new();
+        let mut spec = PrepareFixture::spec();
+        spec.name = "n".repeat(200);
+
+        let socket = fixture.0.join("run").join(&spec.name).join(SOCKET_FILE);
+        let max = if cfg!(target_os = "macos") { 103 } else { 107 };
+        let expected = format!(
+            "socket path is {} bytes, over the {max}-byte limit: {}",
+            socket.as_os_str().len(),
+            socket.display()
+        );
+
+        let error = prepare(&fixture.0, &spec).expect_err("the over-limit path is refused");
+        assert_eq!(error.to_string(), expected);
+    }
+
+    #[test]
     fn prepare_replaces_a_stale_run_directory_and_keeps_state() {
         let fixture = PrepareFixture::new();
         let spec = PrepareFixture::spec();
