@@ -429,12 +429,17 @@ fn decode_reply(line: &[u8], id: &Value) -> Result<StallStartResult, ClientError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::{self, DirBuilder};
+    use std::io::ErrorKind;
     use std::io::Read;
     use std::net::Shutdown;
+    use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    const MAX_ATTEMPTS: u32 = 16;
 
     /// Runs a handshake against a fake barn on the other end of a socket pair.
     ///
@@ -635,35 +640,55 @@ mod tests {
         );
     }
 
-    /// A unique scratch directory that cleans itself up at the end of a test.
-    struct TempDir(PathBuf);
+    /// A scratch root created with exclusive, bounded retries and cleaned up on drop.
+    struct ScratchRoot {
+        path: PathBuf,
+    }
 
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let unique = format!(
-                "barn-stall-{}-{}-{}",
-                label,
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            );
-            let path = std::env::temp_dir().join(unique);
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).expect("a scratch directory");
-            Self(path)
+    impl ScratchRoot {
+        fn new(label: &str) -> io::Result<Self> {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let pid = std::process::id() % 10_000_000;
+            for attempt in 0..MAX_ATTEMPTS {
+                let counter = NEXT.fetch_add(1, Ordering::Relaxed) % 10_000_000;
+                let path =
+                    PathBuf::from("/tmp").join(format!("{label}-{pid:07}-{counter:07}-{attempt}"));
+                match DirBuilder::new().mode(0o700).create(&path) {
+                    Ok(()) => return Ok(Self { path }),
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                "no free scratch root",
+            ))
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
         }
     }
 
-    impl Drop for TempDir {
+    impl Drop for ScratchRoot {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// A unique scratch directory that cleans itself up at the end of a test.
+    struct TempDir(ScratchRoot);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            Self(ScratchRoot::new(&format!("barn-stall-{label}")).expect("a scratch root"))
         }
     }
 
     #[test]
     fn a_silent_peer_times_out() {
         let scratch = TempDir::new("silent");
-        let path = scratch.0.join("stall.sock");
+        let path = scratch.0.path().join("stall.sock");
         let listener = UnixListener::bind(&path).expect("a listener");
         let timeout = Duration::from_millis(200);
         let started = Instant::now();

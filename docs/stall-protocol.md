@@ -65,6 +65,12 @@ After a bad frame from the host, barn exits 1 without draining.
   `proto.sock`, `host.sock` and `policy.json` from a stale run directory,
   leaving the stall's state folder intact. Any other entry in that directory makes the
   start fail with `removing stale stall run directory` (`DirectoryNotEmpty`).
+- The socket path `state_dir/run/<stall>/proto.sock` must not exceed the Unix
+  `sun_path` capacity in bytes: 103 on macOS and 107 on Linux, because one byte
+  is reserved for the terminating NUL. `host.sock` in the same directory is one
+  byte shorter. barn checks the final path before binding and refuses with
+  `socket path is <len> bytes, over the <max>-byte limit: <path>`; the launch
+  failure line carries the same message. No stall name is capped.
 - barn also binds `state_dir/run/<stall>/host.sock` before spawning the
   stall, a Unix socket with mode `0600` in the same directory with mode
   `0700`. tack receives the socket's absolute path and a single-use host

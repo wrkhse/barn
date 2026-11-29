@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use barn_stall::protocol::{HostStartParams, PROTOCOL_VERSION, method};
+use barn_test_support::ScratchRoot;
 use serde_json::{Value, json};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -36,7 +37,7 @@ const POLL: Duration = Duration::from_millis(20);
 /// failure is reported instead of hidden in an unread pipe. The child and any
 /// stall it leaves behind are cleaned up on drop.
 struct Launch {
-    dir: PathBuf,
+    dir: ScratchRoot,
     plugin: PathBuf,
     state: PathBuf,
     child: Option<Child>,
@@ -62,10 +63,8 @@ fn must_res<T, E>(value: Result<T, E>, what: &str) -> T {
 impl Launch {
     fn new() -> io::Result<Self> {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("barn-launch-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let plugin = dir.join(format!("plugin-{n}"));
+        let dir = ScratchRoot::new("launch")?;
+        let plugin = dir.join(format!("plugin-{n}").as_str());
         let state = dir.join("state");
         fs::create_dir_all(&plugin)?;
         fs::create_dir_all(&state)?;
@@ -365,7 +364,6 @@ impl Launch {
 impl Drop for Launch {
     fn drop(&mut self) {
         self.cleanup();
-        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
