@@ -20,8 +20,8 @@ use tokio::time::timeout;
 
 use crate::Grant;
 use crate::supervisor::{
-    HostDeny, HostEndpoint, RunningStall, SOCKET_FILE, SOCKET_PATH_MAX, StallEvent, StallReceiver,
-    StallSpec, StallWriter, Supervisor, SupervisorError, check_socket_path, split_stall_reader,
+    HostDeny, HostEndpoint, RunningStall, SOCKET_FILE, StallEvent, StallReceiver, StallSpec,
+    StallWriter, Supervisor, SupervisorError, check_socket_path, split_stall_reader,
     stall_control_request,
 };
 
@@ -900,14 +900,14 @@ mod tests {
 
     use super::{
         Cli, CliCommand, DRAIN_DEADLINE_MS, DRAIN_MARGIN_MS, DRAIN_WAIT_TIMEOUT, Grant, HostDeny,
-        HostEndpoint, MAX_LAUNCH_LINE_BYTES, SOCKET_FILE, SOCKET_PATH_MAX, StallCommand,
-        StallEvent, StallReceiver, StallSpec, StallWriter, StallsCommand, StartError, StartFailure,
-        Supervisor, SupervisorError, drain_reply, drain_stall, endpoint_line, error_line,
-        helper_from, idle_event_failure, is_drain_reply, locked_run_dir, opened_run_dir,
-        parked_event_failure, prepare_launch, report_failure, runtime_from, stall_died, stall_spec,
-        start, start_async, state_dir, state_dir_from, write_endpoint, write_endpoint_to,
-        write_line,
+        HostEndpoint, MAX_LAUNCH_LINE_BYTES, SOCKET_FILE, StallCommand, StallEvent, StallReceiver,
+        StallSpec, StallWriter, StallsCommand, StartError, StartFailure, Supervisor,
+        SupervisorError, drain_reply, drain_stall, endpoint_line, error_line, helper_from,
+        idle_event_failure, is_drain_reply, locked_run_dir, opened_run_dir, parked_event_failure,
+        prepare_launch, report_failure, runtime_from, stall_died, stall_spec, start, start_async,
+        state_dir, state_dir_from, write_endpoint, write_endpoint_to, write_line,
     };
+    use crate::supervisor::SOCKET_PATH_MAX;
     use crate::supervisor::spawn_stall_reader;
     use crate::test_support::ScratchRoot;
 
@@ -1154,14 +1154,15 @@ mod tests {
             socket.display()
         );
 
-        let error = prepare_launch(
+        let Err(error) = prepare_launch(
             &plugin,
             Path::new("/usr/bin/true"),
             4321,
             PathBuf::from("/usr/bin/true"),
             state_dir,
-        )
-        .expect_err("an over-long state directory is refused");
+        ) else {
+            panic!("an over-long state directory is refused")
+        };
         assert_eq!(error.to_string(), expected);
     }
 

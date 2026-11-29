@@ -154,7 +154,7 @@ impl ScratchRoot {
                 PathBuf::from("/tmp").join(format!("{label}-{pid:07}-{counter:07}-{attempt}"));
             match DirBuilder::new().mode(0o700).create(&path) {
                 Ok(()) => return Ok(Self { path }),
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
         }

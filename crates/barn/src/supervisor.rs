@@ -4083,7 +4083,10 @@ mod tests {
             pid: std::process::id(),
             transport: test_transport(fixture.0.path(), Some(deadline)),
             host: test_host_transport(fixture.0.path(), Some(issued(deadline))),
-            supervisor: Supervisor::new(fixture.0.clone(), PathBuf::from("/usr/bin/true")),
+            supervisor: Supervisor::new(
+                fixture.0.path().to_path_buf(),
+                PathBuf::from("/usr/bin/true"),
+            ),
             spec: PrepareFixture::spec(),
             started: Instant::now(),
             epoch: Instant::now(),
@@ -4451,7 +4454,7 @@ mod tests {
             .create(state_only.0.join("FOO"))
             .expect("the state-only case variant");
         assert!(matches!(
-            prepare(&state_only.0, &spec("foo")),
+            prepare(state_only.0.path(), &spec("foo")),
             Err(SupervisorError::NameCollision)
         ));
 
@@ -4467,7 +4470,7 @@ mod tests {
             .create(run.join("FOO"))
             .expect("the run-only case variant");
         assert!(matches!(
-            prepare(&run_only.0, &spec("foo")),
+            prepare(run_only.0.path(), &spec("foo")),
             Err(SupervisorError::NameCollision)
         ));
     }
@@ -5095,7 +5098,7 @@ mod tests {
         let fixture = PrepareFixture::new();
         let shim = fake_shim(&fixture);
         let grant = Grant {
-            read_paths: vec![fixture.0.clone()],
+            read_paths: vec![fixture.0.path().to_path_buf()],
             ..Grant::default()
         };
 
