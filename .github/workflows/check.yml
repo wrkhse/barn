@@ -721,3 +721,40 @@ jobs:
           set -euo pipefail
           echo "::error::No fresh review was posted at this head; the merge gate cannot pass."
           exit 1
+
+  review-fixtures-macos:
+    name: review-fixtures (macos-latest)
+    # Unconditional: the per-leg context must exist on every pull request.
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Assert system bash 3.2
+        shell: /bin/bash --noprofile --norc -eo pipefail {0}
+        run: |
+          printf 'system bash: %s\n' "$BASH_VERSION"
+          case "$BASH_VERSION" in
+            3.2.*) ;;
+            *) echo "::error::macOS bash 3.2 guard ran under $BASH_VERSION" >&2; exit 1 ;;
+          esac
+      - name: Review no-result check fixture
+        shell: /bin/bash --noprofile --norc -eo pipefail {0}
+        run: /bin/bash .github/scripts/test-check-review-output.sh
+      - name: Posted verdict anchoring fixture
+        shell: /bin/bash --noprofile --norc -eo pipefail {0}
+        run: /bin/bash .github/scripts/test-review-post.sh
+      - name: Review bootstrap fixture
+        shell: /bin/bash --noprofile --norc -eo pipefail {0}
+        run: /bin/bash .github/scripts/test-review-bootstrap.sh
+      - name: Review input gathering fixture
+        shell: /bin/bash --noprofile --norc -eo pipefail {0}
+        run: /bin/bash .github/scripts/test-gather-review-input.sh
+      - name: Carry-forward fixture
+        shell: /bin/bash --noprofile --norc -eo pipefail {0}
+        run: /bin/bash .github/scripts/test-carry-forward.sh
+      - name: Verdict enforcement fixture
+        shell: /bin/bash --noprofile --norc -eo pipefail {0}
+        run: /bin/bash .github/scripts/test-enforce-verdict.sh
