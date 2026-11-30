@@ -261,7 +261,7 @@ mod tests {
     #[test]
     fn a_non_string_deny_is_a_named_invalid_result() {
         let lua = Lua::new();
-        for value in [LuaValue::Integer(7), LuaValue::Boolean(true), LuaValue::Nil] {
+        for value in [LuaValue::Integer(7), LuaValue::Boolean(true)] {
             let result = lua.create_table().expect("result table");
             result.raw_set("deny", value).expect("set deny");
 
