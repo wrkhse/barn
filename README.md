@@ -1,52 +1,64 @@
 # barn
 
-barn is a daemon engine that makes sandboxing and enforcement easy. It ships as
-tack's daemon module: each tool's daemon runs as a sandboxed **stall** that
-holds only its own logic (request handlers, background jobs and events), and
-barn enforces its grants, secrets and limits.
+barn is the sandbox and runtime-stall engine on a wrkhse machine. A project
+ships a **stall**, an adapter holding only its own request handlers, background
+jobs and events. barn starts each stall in its own sandboxed child process
+under a grant, holds every listener, and brokers the network, secrets, webhooks
+and MCP, so no project builds a daemon.
 
-barn starts each stall in its own sandboxed child process, holds every
-listener, and brokers the network, secrets, webhooks, MCP and upgrades.
+tack, chauffeur and sourcefed depend on barn, and a person or program reaches
+it through `control` JSON-RPC, listeners and the CLI.
 
 ## Design
 
-Every listener, socket and secret on a wrkhse machine lives in barn. A project
-ships a **stall**, not a daemon: an adapter holding only its request
-handlers, background jobs and events. Built on barn's stall SDK, a stall speaks
-the [stall protocol](docs/stall-protocol.md) over a socket it inherits from
-barn, so it can be written in any language. The SDK comes as a Rust crate, and stall
-scripts are Luau, typed by `stall.d.luau`.
-
-A stall runs in its own sandboxed child process under only what its grant
-allows: a sandbox profile, no direct network and no secrets in its environment.
-barn starts, restarts and upgrades stalls, holds their listeners and sockets,
-runs the launchd or systemd service, keeps logs and health, and brokers secrets,
-webhooks and MCP.
-
 ```mermaid
-flowchart LR
-    CL["clients: OpenCode, Pi, CLI,<br/>adapters"] -- "HTTP, SSE, JSON-RPC,<br/>webhooks" --> L
-    subgraph B["barn: tack's daemon module"]
-        L["listeners"]
-        S["supervisor<br/>start, health, restart, logs"]
-        BR["broker<br/>grants, secrets, budgets"]
-        GW["MCP gateway"]
+flowchart TB
+    subgraph CON["Connections: how a person or program reaches barn"]
+        T["tack, chauffeur, sourcefed"]
+        CLI["CLI"]
+        LI["listeners"]
+        C["control JSON-RPC"]
+        subgraph EXT["Extensions: what a project ships"]
+            ST["stalls<br/>one per tool"]
+            RT["runtime stalls<br/>Luau first"]
+            subgraph CORE["Core: a sandbox and runtime-stall engine"]
+                SU["supervisor"]
+                SB["sandbox"]
+                PR["stall protocol"]
+            end
+        end
     end
-    L -- "stall protocol" --> ST["stalls<br/>handlers, jobs, events"]
-    S -- "sandbox, grant" --> ST
-    BR -- "HTTPS, secret added" --> NET["APIs and model providers"]
-    GW -- "stdio, own sandbox" --> MCP["MCP servers"]
+    T -- "runs Luau" --> RT
+    CLI -- "starts a stall" --> ST
+    LI -- "requests" --> ST
+    C -- "requests" --> ST
+    ST -- "one child each" --> SB
+    SU -- "spawns" --> SB
+    RT -- "messages" --> PR
 ```
 
-| Part                                                                                                                                                                                                                           | What it does                                                                                                                                                                   |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [Supervisor](https://github.com/wrkhse/barn/issues/1)                                                                                                                                                                          | Starts, health-checks, restarts with backoff and upgrades stalls; through a restart it holds the sockets and queues requests until the new stall is ready.                     |
-| [Sandbox](https://github.com/wrkhse/barn/issues/11)                                                                                                                                                                            | Turns a grant into an OS policy, nono on macOS and bubblewrap on Linux, allowing only the broker as a network destination and stopping the whole process tree.                 |
-| [Broker](https://github.com/wrkhse/barn/issues/9)                                                                                                                                                                              | The only network exit: checks each request against the grant, adds the named secret, never follows a redirect, logs every request and shares per-secret budgets across stalls. |
-| [Gateway](https://github.com/wrkhse/barn/issues/10)                                                                                                                                                                            | The one door to MCP servers: shows a stall only its granted tools, runs each local server in its own sandbox and sends its traffic through the broker.                         |
-| [Conformance](https://github.com/wrkhse/barn/issues/12)                                                                                                                                                                        | One suite per protocol that an implementation in any language passes to implement it, each with a deliberate break that must fail the suite.                                   |
-| [Workhorse stall](https://github.com/wrkhse/barn/issues/13)                                                                                                                                                                    | Holds sessions, steering, the approvals queue and `control`, starts on demand and asks barn to launch each agent under its session's grant with `proc.spawn`.                  |
-| Contracts: [grant](https://github.com/wrkhse/barn/issues/14), [steering](https://github.com/wrkhse/barn/issues/15), [approvals](https://github.com/wrkhse/barn/issues/16), [control](https://github.com/wrkhse/barn/issues/17) | Decide what a session may touch, let rules block, rewrite or ask within that ceiling, queue human decisions and carry them as JSON-RPC.                                        |
+Three rings. The **core** is a sandbox and runtime-stall engine: it starts each
+stall, applies the grant and speaks the stall protocol. The **extensions**
+are what a project ships: a stall per tool, plus runtime stalls that hold
+plugin code, Luau first. The **connections** are how people and programs reach
+them: tack, chauffeur and sourcefed, `control` JSON-RPC, the listeners
+barn holds, and the CLI.
+
+A stall ships logic only. barn owns everything the stall must not do itself:
+starting and restarting it, the sockets, the sandbox, secrets, the network and
+budgets. Starting a stall:
+
+```mermaid
+sequenceDiagram
+    participant T as tack
+    participant B as barn
+    participant S as stall
+    T->>B: barn stall start
+    B-->>T: host.sock and token
+    B->>S: spawn the sandboxed child
+    S->>B: stall.start
+    B-->>S: state path
+```
 
 ## Install
 
@@ -74,31 +86,37 @@ barn-stall = { git = "https://github.com/wrkhse/barn", rev = "521d5f88e565244e72
 The crate holds the [stall protocol](docs/stall-protocol.md)'s version, limits,
 method names and message types.
 
-## Roadmap
-
-- [ ] The supervisor: start, restart and upgrade stalls and hold their listeners
-      ([barn#1](https://github.com/wrkhse/barn/issues/1))
-- [ ] [Broker](https://github.com/wrkhse/barn/issues/9),
-      [gateway](https://github.com/wrkhse/barn/issues/10),
-      [sandbox](https://github.com/wrkhse/barn/issues/11) and
-      [conformance](https://github.com/wrkhse/barn/issues/12)
-- [ ] [The workhorse stall and CLI](https://github.com/wrkhse/barn/issues/13)
-- [ ] Contracts: [grant](https://github.com/wrkhse/barn/issues/14),
-      [steering](https://github.com/wrkhse/barn/issues/15),
-      [approvals](https://github.com/wrkhse/barn/issues/16),
-      [control](https://github.com/wrkhse/barn/issues/17)
-
 ## More
 
 - [The plan](https://github.com/wrkhse/barn/issues/1)
 - [Stall protocol](docs/stall-protocol.md)
-- [Broker](https://github.com/wrkhse/barn/issues/9),
-  [gateway](https://github.com/wrkhse/barn/issues/10),
-  [sandbox](https://github.com/wrkhse/barn/issues/11),
-  [conformance](https://github.com/wrkhse/barn/issues/12),
-  [workhorse stall](https://github.com/wrkhse/barn/issues/13)
-- Contracts: [grant](https://github.com/wrkhse/barn/issues/14),
-  [steering](https://github.com/wrkhse/barn/issues/15),
-  [approvals](https://github.com/wrkhse/barn/issues/16),
-  [control](https://github.com/wrkhse/barn/issues/17)
+- [Sandbox](docs/sandbox.md)
+- [Slice 1](docs/plans/slices/slice-1.md)
 - [Contributor and agent guidance](AGENTS.md)
+
+## Roadmap
+
+- [ ] Slice 1: a stall started in its own sandboxed child process
+      ([barn#21](https://github.com/wrkhse/barn/issues/21))
+- [ ] Runtime stalls, Luau first and QuickJS or V8 later
+      ([barn#23](https://github.com/wrkhse/barn/issues/23))
+- [ ] tack's Luau crate moved into barn
+      ([barn#23](https://github.com/wrkhse/barn/issues/23))
+- [ ] The grant contract
+      ([barn#14](https://github.com/wrkhse/barn/issues/14))
+- [ ] Steering rules that block, rewrite or ask
+      ([barn#15](https://github.com/wrkhse/barn/issues/15))
+- [ ] The approvals queue
+      ([barn#16](https://github.com/wrkhse/barn/issues/16))
+- [ ] The control contract
+      ([barn#17](https://github.com/wrkhse/barn/issues/17))
+- [ ] The broker, barn's only network exit
+      ([barn#9](https://github.com/wrkhse/barn/issues/9))
+- [ ] The MCP gateway
+      ([barn#10](https://github.com/wrkhse/barn/issues/10))
+- [ ] The sandbox that turns a grant into an OS policy
+      ([barn#11](https://github.com/wrkhse/barn/issues/11))
+- [ ] A conformance suite per protocol
+      ([barn#12](https://github.com/wrkhse/barn/issues/12))
+- [ ] The workhorse stall
+      ([barn#13](https://github.com/wrkhse/barn/issues/13))
