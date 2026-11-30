@@ -51,7 +51,7 @@ job_block() {
 # 1. The PR job set is exactly the reduced set.
 job_keys "$check" | LC_ALL=C sort > "$tmp/jobs.actual"
 printf '%s\n' clippy deny fmt linux-nonddebian mutants review \
-  review-fixtures-macos test test-macos \
+  review-fixtures-macos test test-macos test-macos-infra-skip \
   | LC_ALL=C sort > "$tmp/jobs.expected"
 if ! diff -u "$tmp/jobs.expected" "$tmp/jobs.actual" > "$tmp/jobs.diff"; then
   cat "$tmp/jobs.diff" >&2
@@ -62,6 +62,22 @@ for absent in msrv docs mutants-shard; do
     die "PR job set still contains $absent"
   fi
 done
+# All seven required contexts still appear as job keys or a job block name,
+# and the new classification job is deliberately not one of them.
+for name in review fmt clippy test mutants deny; do
+  has_line "$tmp/jobs.actual" "$name" || die "required context $name is no longer a job key"
+done
+grep -Fq -- 'name: review-fixtures (macos-latest)' "$check" \
+  || die 'required context review-fixtures (macos-latest) is missing'
+classify_block=$(job_block test-macos-infra-skip "$check")
+[ -n "$classify_block" ] || die 'classification job is missing'
+grep -Fq -- 'name: test-macos infrastructure classification (non-required)' <<< "$classify_block" \
+  || die 'classification job is not marked non-required'
+review_block=$(job_block review "$check")
+if grep -Fq -- 'test-macos-infra-skip' <<< "$review_block"; then
+  die 'classification job leaked into the required review needs'
+fi
+printf '%s\n' 'ok: seven required contexts remain; classification is not one of them'
 rf=$(job_block review-fixtures-macos "$check")
 [ -n "$rf" ] || die 'review-fixtures-macos job is missing'
 grep -Fq -- 'name: review-fixtures (macos-latest)' <<< "$rf" \

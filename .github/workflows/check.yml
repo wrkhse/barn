@@ -56,6 +56,9 @@ jobs:
       - name: Reduced required-set gate fixture
         shell: bash
         run: bash .github/scripts/test-reduction-gate.sh
+      - name: Test named macOS infrastructure skip
+        shell: bash
+        run: bash .github/scripts/test-macos-infra-skip.sh
 
   clippy:
     needs: [fmt]
@@ -213,6 +216,32 @@ jobs:
           done
           test "$ran" -eq 30
       - run: cargo test --doc --workspace --locked
+
+  test-macos-infra-skip:
+    name: test-macos infrastructure classification (non-required)
+    needs: [test-macos]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Classify the macOS test outcome
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          gh api --paginate \
+            "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100&filter=latest" \
+            > "$RUNNER_TEMP/macos-jobs.json"
+          bash .github/scripts/classify-macos-outcome.sh "$RUNNER_TEMP/macos-jobs.json"
 
   # The real stall exec proof on a non-Debian layout: Fedora keeps its loader in
   # /usr/lib64. The policy test grants that library folder read and execute but
