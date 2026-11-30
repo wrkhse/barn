@@ -104,12 +104,12 @@ pub(super) fn decode_hook_result(value: LuaValue) -> Result<HookResult, EngineEr
             require_true(&table, "allow")?;
             Ok(HookResult::Allow)
         }
-        "deny" => {
-            let reason = table
-                .get::<Option<String>>("deny")?
-                .ok_or_else(|| EngineError::InvalidResult("deny must be a string".into()))?;
-            Ok(HookResult::Deny { reason })
-        }
+        "deny" => match table.get::<LuaValue>("deny")? {
+            LuaValue::String(reason) => Ok(HookResult::Deny {
+                reason: reason.to_str()?.to_string(),
+            }),
+            _ => Err(EngineError::InvalidResult("deny must be a string".into())),
+        },
         "rewrite" => Ok(HookResult::Rewrite {
             payload: lua_to_json(table.get::<LuaValue>("rewrite")?, 0)?,
         }),
@@ -256,6 +256,22 @@ mod tests {
             &Ok(HookResult::Drop),
             &Ok(Outcome::Drop),
         );
+    }
+
+    #[test]
+    fn a_non_string_deny_is_a_named_invalid_result() {
+        let lua = Lua::new();
+        for value in [LuaValue::Integer(7), LuaValue::Boolean(true), LuaValue::Nil] {
+            let result = lua.create_table().expect("result table");
+            result.raw_set("deny", value).expect("set deny");
+
+            let expected = EngineError::InvalidResult("deny must be a string".into());
+            assert_decoders(
+                LuaValue::Table(result),
+                &Err(expected.clone()),
+                &Err(expected),
+            );
+        }
     }
 
     #[test]
