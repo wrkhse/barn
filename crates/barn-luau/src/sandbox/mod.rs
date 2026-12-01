@@ -155,7 +155,8 @@ impl Sandbox {
     /// Returns [`EngineError::UnknownTool`] when the `tools` table has no
     /// entry keyed by `name` or that entry has no `run` function,
     /// [`EngineError::Limit`] when the call is bounded,
-    /// [`EngineError::InvalidResult`] when the tool returns malformed content,
+    /// [`EngineError::InvalidResult`] when the `tools` table, the entry or
+    /// its `run` is wrongly typed or the tool returns malformed content,
     /// [`EngineError::Capability`] when a callback error reaches the host,
     /// and [`EngineError::Poisoned`] after a call panics.
     pub fn run(&self, name: &str, input: &Value, deadline_ms: u64) -> Result<Value, EngineError> {
@@ -183,19 +184,39 @@ impl Sandbox {
     }
 
     fn run_runnable(&self, name: &str, input: &Value) -> Result<Value, EngineError> {
-        let tools = self
-            .plugin
-            .get::<Option<Table>>("tools")?
-            .ok_or_else(|| EngineError::UnknownTool(name.to_owned()))?;
-        let definition = tools
-            .get::<Option<Table>>(name)?
-            .ok_or_else(|| EngineError::UnknownTool(name.to_owned()))?;
-        let run = definition
-            .get::<Option<Function>>("run")?
-            .ok_or_else(|| EngineError::UnknownTool(name.to_owned()))?;
+        let run = self.find_runnable(name)?;
         let lua_input = json_to_lua(&self.lua, input, 0)?;
         let result = run.call::<LuaValue>((lua_input, self.ctx(&Value::Null)?))?;
 
         lua_to_json(result, 0)
+    }
+
+    /// Find the `run` function of the tool keyed by `name`, naming any
+    /// wrongly typed step on the way.
+    fn find_runnable(&self, name: &str) -> Result<Function, EngineError> {
+        let unknown = || EngineError::UnknownTool(name.to_owned());
+
+        let tools = match self.plugin.get::<LuaValue>("tools")? {
+            LuaValue::Nil => return Err(unknown()),
+            LuaValue::Table(tools) => tools,
+            _ => return Err(EngineError::InvalidResult("tools must be a table".into())),
+        };
+        let definition = match tools.get::<LuaValue>(name)? {
+            LuaValue::Nil => return Err(unknown()),
+            LuaValue::Table(definition) => definition,
+            _ => {
+                return Err(EngineError::InvalidResult(format!(
+                    "tool {name} must be a table"
+                )));
+            }
+        };
+
+        match definition.get::<LuaValue>("run")? {
+            LuaValue::Nil => Err(unknown()),
+            LuaValue::Function(run) => Ok(run),
+            _ => Err(EngineError::InvalidResult(format!(
+                "tool {name} run must be a function"
+            ))),
+        }
     }
 }

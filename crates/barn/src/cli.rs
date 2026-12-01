@@ -4,7 +4,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -225,6 +225,9 @@ enum StartError {
     /// The stall program has no execute permission bit.
     #[error("stall program is not executable")]
     ProgramNotExecutable,
+    /// The stall program has more than one hard link.
+    #[error("stall program has more than one hard link")]
+    ProgramHardLinked,
     /// The stall program sits inside a folder the stall can write.
     #[error("stall program is inside a writable folder")]
     ProgramInWritableFolder,
@@ -299,6 +302,7 @@ impl StartError {
             Self::ProgramMissing => "program missing",
             Self::ProgramNotFile => "program is not a file",
             Self::ProgramNotExecutable => "program not executable",
+            Self::ProgramHardLinked => "program has hard links",
             Self::ProgramInWritableFolder => "program inside a writable folder",
             Self::StateDirMissing => "state directory unavailable",
             Self::RelativeStateDir => "state directory path not absolute",
@@ -836,9 +840,12 @@ fn stall_spec(plugin: &Path, program: &Path) -> Result<StallSpec, StartError> {
 /// Resolves the stall program and refuses one the stall could replace.
 ///
 /// The path must be absolute, name an existing regular file with an execute
-/// bit, and lie outside every writable folder. Every check runs on the
-/// canonical path, so a symlink cannot point the launch into a writable
-/// folder. No `PATH` search happens.
+/// bit and a single hard link, and lie outside every writable folder. Every
+/// check runs on the canonical path, so a symlink cannot point the launch into
+/// a writable folder. A hard link outside a writable folder can share its inode
+/// with a file inside one, which the stall could rewrite, and the canonical
+/// path cannot reveal that, so a program with more than one link is refused.
+/// No `PATH` search happens.
 fn stall_program(program: &Path, writable: &[PathBuf]) -> Result<PathBuf, StartError> {
     if !program.is_absolute() {
         return Err(StartError::ProgramRelative);
@@ -867,6 +874,10 @@ fn stall_program(program: &Path, writable: &[PathBuf]) -> Result<PathBuf, StartE
 
     if metadata.permissions().mode() & 0o111 == 0 {
         return Err(StartError::ProgramNotExecutable);
+    }
+
+    if metadata.nlink() > 1 {
+        return Err(StartError::ProgramHardLinked);
     }
 
     for folder in writable {
@@ -1213,6 +1224,21 @@ mod tests {
     }
 
     #[test]
+    fn a_hard_linked_program_is_a_named_failure() {
+        let (root, plugin) = plugin_root("prog-hard");
+        let target = stub_program(&plugin.join("stall"), 0o755);
+        fs::create_dir_all(root.join("bin")).expect("a bin folder");
+        fs::hard_link(&target, root.join("bin").join("stall")).expect("a hard link");
+
+        assert_eq!(
+            stall_spec(&plugin, &root.join("bin").join("stall"))
+                .err()
+                .map(|error| error.reason()),
+            Some("program has hard links")
+        );
+    }
+
+    #[test]
     fn a_program_inside_the_plugin_folder_is_a_named_failure() {
         let (_root, plugin) = plugin_root("prog-in");
         let program = stub_program(&plugin.join("stall"), 0o755);
@@ -1457,6 +1483,7 @@ mod tests {
             (StartError::ProgramMissing, "program missing"),
             (StartError::ProgramNotFile, "program is not a file"),
             (StartError::ProgramNotExecutable, "program not executable"),
+            (StartError::ProgramHardLinked, "program has hard links"),
             (
                 StartError::ProgramInWritableFolder,
                 "program inside a writable folder",

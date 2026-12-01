@@ -28,13 +28,18 @@ barn canonicalizes `--program`, resolving symlinks, and searches no `PATH` for
 it. It refuses the launch, with the reason on the stdout line, when the program
 is:
 
-| Reason                             | The program is                  |
-| ---------------------------------- | ------------------------------- |
-| `program path not absolute`        | given as a relative path        |
-| `program missing`                  | not there                       |
-| `program is not a file`            | not a regular file              |
-| `program not executable`           | a file without an execute bit   |
-| `program inside a writable folder` | in a folder the stall can write |
+| Reason                             | The program is                      |
+| ---------------------------------- | ----------------------------------- |
+| `program path not absolute`        | given as a relative path            |
+| `program missing`                  | not there                           |
+| `program is not a file`            | not a regular file                  |
+| `program not executable`           | a file without an execute bit       |
+| `program has hard links`           | a file with more than one hard link |
+| `program inside a writable folder` | in a folder the stall can write     |
+
+barn runs these checks before launch and barn-exec execs the canonical path;
+another principal that swaps the file, or a folder above it, between the check
+and the exec is outside what the check covers.
 
 The grant's executable is the canonical program. The plugin folder is the
 program's first argument, names the stall, and is the only folder the grant

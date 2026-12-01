@@ -1266,6 +1266,33 @@ fn a_tool_without_run_is_unknown() {
 }
 
 #[test]
+fn a_wrongly_typed_tool_is_named() {
+    for (source, expected) in [
+        ("return { tools = 5 }", "tools must be a table"),
+        ("return { tools = { x = 5 } }", "tool x must be a table"),
+        (
+            "return { tools = { x = { run = 5 } } }",
+            "tool x run must be a function",
+        ),
+    ] {
+        let scratch = Scratch::new();
+        scratch.write("plugin.luau", source);
+        let sandbox = Sandbox::new(
+            scratch.path(),
+            default_limits(),
+            Capabilities::default(),
+            test_clock(),
+        )
+        .expect("fixture loads");
+
+        assert_eq!(
+            sandbox.run("x", &json!({}), DEFAULT_DEADLINE_MS),
+            Err(EngineError::InvalidResult(expected.into()))
+        );
+    }
+}
+
+#[test]
 fn a_non_function_hook_is_invalid() {
     let scratch = Scratch::new();
     scratch.write(
