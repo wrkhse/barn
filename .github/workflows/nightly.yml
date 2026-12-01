@@ -166,3 +166,50 @@ jobs:
               jq -s -r '"- tested: \(map(.total_mutants)|add)", "- caught: \(map(.caught)|add)", "- missed: \(map(.missed)|add)", "- timeouts: \(map(.timeout)|add)", "- unviable: \(map(.unviable)|add)"' "${files[@]}"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # A real job, not a fixture: it runs the workspace tests under the slow-list
+  # profile from .config/nextest.toml (period 10s, no termination) and publishes
+  # what nextest marks SLOW. pipefail keeps a real test failure red, and
+  # --no-fail-fast keeps one failure from hiding the rest of the list; the
+  # profile only lowers the report threshold, so a test the required test job
+  # passes cannot fail here.
+  slow-list:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The extractor is the only logic here; prove it before the 20 minute run.
+      - name: Test the slow-list extractor
+        shell: bash
+        run: bash .github/scripts/test-slow-list.sh
+      - name: Install the pinned toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Run tests and collect the slow list
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo nextest run --profile slow-list --no-fail-fast \
+            --workspace --locked --features barn/test-fixtures 2>&1 | tee nextest.log
+          bash .github/scripts/slow-list.sh nextest.log > slow-list.txt
+          {
+            echo "### Slow tests (nextest profile slow-list, slow-timeout 10s)"
+            echo "SLOW lines: $(wc -l < slow-list.txt | tr -d ' ')"
+            cat slow-list.txt
+            grep -E '^[[:space:]]*Summary' nextest.log || true
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: slow-list
+          path: slow-list.txt
+          if-no-files-found: error

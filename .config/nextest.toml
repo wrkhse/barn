@@ -1,2 +1,11 @@
+# The required test job keeps nextest's 30s slow period and its termination: a
+# test still running after four periods is killed and fails the job.
 [profile.default]
 slow-timeout = { period = "30s", terminate-after = 4 }
+
+# The nightly slow list runs under this profile. Ten seconds is a third of the
+# required job's period and a twelfth of its termination cap, so it surfaces the
+# tail worth watching; it reports and terminates nothing, and no required job
+# runs under it.
+[profile.slow-list]
+slow-timeout = "10s"
