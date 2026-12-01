@@ -1211,6 +1211,24 @@ mod tests {
     }
 
     #[test]
+    fn a_program_path_through_a_file_is_a_named_io_failure() {
+        let (root, plugin) = plugin_root("prog-notdir");
+        let file = stub_program(&root.join("bin").join("stall"), 0o755);
+        let program = file.join("inner");
+
+        let Some(failure) = stall_spec(&plugin, &program).err() else {
+            panic!("a path through a file is refused")
+        };
+
+        assert_eq!(failure.reason(), "resolving the stall program");
+        let StartError::Io { operation, source } = failure else {
+            panic!("a path through a file is an Io failure")
+        };
+        assert_eq!(operation, "resolving the stall program");
+        assert_eq!(source.kind(), io::ErrorKind::NotADirectory);
+    }
+
+    #[test]
     fn a_non_executable_program_is_a_named_failure() {
         let (root, plugin) = plugin_root("prog-mode");
         let program = stub_program(&root.join("bin").join("stall"), 0o644);
