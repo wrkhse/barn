@@ -320,20 +320,18 @@ async fn a_real_stall_execs_and_authenticates_without_a_cli_change() {
     let scratch = Scratch::new().expect("scratch folder");
     let barn = PathBuf::from(env!("CARGO_BIN_EXE_barn"));
     let beside_helper = barn.with_file_name("barn-exec");
-    let beside_program = barn.with_file_name("barn-luau-stall");
     let debug = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug");
     let debug_helper = debug.join("barn-exec");
-    let debug_program = debug.join("barn-luau-stall");
+    let program = PathBuf::from(env!("CARGO_BIN_EXE_barn-test-stall"));
 
-    // The CLI finds both binaries beside the running barn; use those same
-    // paths here, without starting a CLI process. cargo-mutants builds in an
-    // isolated target dir with no siblings, so build both binaries and look
-    // in the target dir inherited from the test when neither usual place has
-    // them.
-    let (helper, program) = if beside_helper.is_file() && beside_program.is_file() {
-        (beside_helper, beside_program)
-    } else if debug_helper.is_file() && debug_program.is_file() {
-        (debug_helper, debug_program)
+    // The CLI finds the helper beside the running barn; use that same path
+    // here, without starting a CLI process. cargo-mutants builds in an
+    // isolated target dir with no siblings, so build the helper and look in
+    // the target dir inherited from the test when neither usual place has it.
+    let helper = if beside_helper.is_file() {
+        beside_helper
+    } else if debug_helper.is_file() {
+        debug_helper
     } else {
         let inherited_target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
         let target = inherited_target
@@ -341,31 +339,20 @@ async fn a_real_stall_execs_and_authenticates_without_a_cli_change() {
             .map_or_else(|| debug.clone(), |dir| dir.join("debug"));
 
         let mut build = std::process::Command::new("cargo");
-        build.args([
-            "build",
-            "--locked",
-            "-p",
-            "barn-exec",
-            "-p",
-            "barn-luau-stall",
-        ]);
+        build.args(["build", "--locked", "-p", "barn-exec"]);
         if let Some(dir) = &inherited_target {
             build.env("CARGO_TARGET_DIR", dir);
         }
-        let status = build.status().expect("build barn-exec and barn-luau-stall");
-        assert!(
-            status.success(),
-            "build barn-exec and barn-luau-stall failed"
-        );
+        let status = build.status().expect("build barn-exec");
+        assert!(status.success(), "build barn-exec failed");
 
-        (target.join("barn-exec"), target.join("barn-luau-stall"))
+        target.join("barn-exec")
     };
     assert!(helper.is_file(), "barn-exec must be built");
-    assert!(program.is_file(), "barn-luau-stall must be built");
+    assert!(program.is_file(), "barn-test-stall must be built");
 
     let plugin = scratch.dir.join("plugin");
     fs::create_dir(&plugin).expect("plugin folder");
-    fs::write(plugin.join("plugin.luau"), "return { name = 'fixture' }\n").expect("plugin module");
     let spec = StallSpec {
         name: "stall".to_owned(),
         program: program.clone(),

@@ -34,8 +34,7 @@ that crate exists, or its Luau, which `barn-luau` runs.
 | ----------------------------------------------------- | ---------------------------------------------------------------------------------------- |
 | `crates/barn`                                         | the `barn` library and binary hold the supervisor, listeners and CLI                     |
 | `crates/barn-exec`                                    | the sandbox helper: applies a grant's policy, then execs the stall                       |
-| `crates/barn-luau`                                    | the Luau engine moved from tack: host-neutral sandbox, conversion, scoped `require`      |
-| `crates/barn-luau-stall`                              | the stall binary: handshake, verdict bridge and framed serve loop                        |
+| `crates/barn-luau`                                    | the Luau engine: host-neutral sandbox, conversion, scoped `require`                      |
 | `crates/barn-stall`                                   | the Rust stall SDK: the protocol's version, limits, method names and message types       |
 | `docs/stall-protocol.md`                              | the protocol as it is fixed; anything not fixed is marked "for a later slice to confirm" |
 | [grant](https://github.com/wrkhse/barn/issues/14)     | the grant contract and its planned crate                                                 |

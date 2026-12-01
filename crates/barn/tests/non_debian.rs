@@ -92,22 +92,21 @@ fn write_target(library: &Path) -> PathBuf {
     ))
 }
 
-/// The real `barn-exec` and `barn-luau-stall` binaries. cargo-nextest builds
-/// only this package's binaries, so build both helpers in the inherited target
-/// dir when they are not beside barn or in the usual debug folder.
+/// The real `barn-exec` helper and the project stall fixture. cargo-nextest
+/// builds only this package's binaries, so build the helper in the inherited
+/// target dir when it is not beside barn or in the usual debug folder.
 fn binaries() -> (PathBuf, PathBuf) {
+    let program = PathBuf::from(env!("CARGO_BIN_EXE_barn-test-stall"));
     let barn = PathBuf::from(env!("CARGO_BIN_EXE_barn"));
     let beside_helper = barn.with_file_name("barn-exec");
-    let beside_program = barn.with_file_name("barn-luau-stall");
     let debug = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug");
     let debug_helper = debug.join("barn-exec");
-    let debug_program = debug.join("barn-luau-stall");
 
-    if beside_helper.is_file() && beside_program.is_file() {
-        return (beside_helper, beside_program);
+    if beside_helper.is_file() {
+        return (beside_helper, program);
     }
-    if debug_helper.is_file() && debug_program.is_file() {
-        return (debug_helper, debug_program);
+    if debug_helper.is_file() {
+        return (debug_helper, program);
     }
 
     let inherited_target = env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
@@ -115,32 +114,21 @@ fn binaries() -> (PathBuf, PathBuf) {
         .as_ref()
         .map_or_else(|| debug.clone(), |dir| dir.join("debug"));
     let mut build = std::process::Command::new("cargo");
-    build.args([
-        "build",
-        "--locked",
-        "-p",
-        "barn-exec",
-        "-p",
-        "barn-luau-stall",
-    ]);
+    build.args(["build", "--locked", "-p", "barn-exec"]);
     if let Some(dir) = &inherited_target {
         build.env("CARGO_TARGET_DIR", dir);
     }
     assert!(
         build.status().is_ok_and(|status| status.success()),
-        "build barn-exec and barn-luau-stall failed"
+        "build barn-exec failed"
     );
 
     assert!(
         target.join("barn-exec").is_file(),
         "barn-exec must be built"
     );
-    assert!(
-        target.join("barn-luau-stall").is_file(),
-        "barn-luau-stall must be built"
-    );
 
-    (target.join("barn-exec"), target.join("barn-luau-stall"))
+    (target.join("barn-exec"), program)
 }
 
 #[tokio::test]
@@ -248,10 +236,11 @@ fn non_debian_write_fixture() {
     }
 }
 
-/// The Fedora job runs the real stall beside the sandbox proof, so its
-/// handshake and health path are covered on a non-Debian host too.
+/// The Fedora job runs a project stall built on the barn-stall SDK beside the
+/// sandbox proof, so its handshake and health path are covered on a
+/// non-Debian host too.
 #[tokio::test]
-async fn a_real_luau_stall_starts_and_answers_health() {
+async fn a_project_stall_starts_and_answers_health() {
     if !in_ci() || !cfg!(target_os = "linux") {
         return;
     }
@@ -262,11 +251,6 @@ async fn a_real_luau_stall_starts_and_answers_health() {
     let (helper, program) = binaries();
     let plugin = scratch.0.join("plugin");
     fs::create_dir(&plugin).expect("plugin folder");
-    fs::write(
-        plugin.join("plugin.luau"),
-        "return { name = 'fixture', tools = {} }\n",
-    )
-    .expect("plugin module");
     let spec = StallSpec {
         name: "stall".to_owned(),
         program: program.clone(),

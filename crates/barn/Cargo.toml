@@ -11,11 +11,10 @@ repository.workspace = true
 [features]
 default = ["cli"]
 cli = ["dep:clap"]
-test-fixtures = ["dep:barn-exec", "dep:barn-luau-stall"]
+test-fixtures = ["dep:barn-exec"]
 
 [dependencies]
 barn-exec = { path = "../barn-exec", optional = true }
-barn-luau-stall = { path = "../barn-luau-stall", optional = true }
 barn-stall = { path = "../barn-stall" }
 clap = { workspace = true, optional = true }
 nono.workspace = true
@@ -43,7 +42,7 @@ required-features = ["test-fixtures"]
 
 [[bin]]
 name = "barn-test-stall"
-path = "tests/fixtures/barn_luau_stall.rs"
+path = "tests/fixtures/stall.rs"
 required-features = ["test-fixtures"]
 
 [lints]

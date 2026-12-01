@@ -31,85 +31,6 @@ fn serialized_len(value: &Value) -> Result<usize, EngineError> {
         .map_err(|error| EngineError::InvalidResult(error.to_string()))
 }
 
-pub(super) fn tool_name(table: &Table, key: &str) -> Result<String, EngineError> {
-    Ok(table
-        .raw_get::<Option<String>>("name")?
-        .unwrap_or_else(|| key.to_owned()))
-}
-
-pub(super) fn tool_named(tools: &Table, name: &str) -> Result<Option<Table>, EngineError> {
-    // The tools table is bounded by the manifest entry cap, so per-run lookup
-    // work stays bounded even if a plugin populates it at runtime.
-    for (index, pair) in tools.pairs::<LuaValue, LuaValue>().enumerate() {
-        if index >= MAX_ENTRIES {
-            break;
-        }
-        let (key, value) = pair?;
-        let LuaValue::String(key) = key else {
-            continue;
-        };
-        let LuaValue::Table(table) = value else {
-            continue;
-        };
-        if tool_name(&table, &key.to_str()?)? == name {
-            return Ok(Some(table));
-        }
-    }
-    Ok(None)
-}
-
-pub(super) fn read_tool(table: &Table, key: &str) -> Result<(String, Value), EngineError> {
-    let name = tool_name(table, key)?;
-    let description = table
-        .raw_get::<Option<String>>("description")?
-        .unwrap_or_default();
-    let mut fields = Map::new();
-
-    for (index, field) in table.pairs::<LuaValue, LuaValue>().enumerate() {
-        if index >= MAX_ENTRIES {
-            return Err(EngineError::Limit(LimitCause::TooManyEntries {
-                limit: MAX_ENTRIES,
-            }));
-        }
-
-        let (key, value) = field?;
-        if matches!(value, LuaValue::Function(_)) {
-            continue;
-        }
-
-        let LuaValue::String(key) = key else {
-            return Err(EngineError::InvalidResult(
-                "tool field key must be a string".into(),
-            ));
-        };
-        let key = key.to_str()?.to_string();
-        if matches!(key.as_str(), "name" | "description") {
-            continue;
-        }
-
-        fields.insert(key, lua_to_json(value, 0)?);
-    }
-
-    fields.insert("name".into(), Value::String(name.clone()));
-    fields.insert("description".into(), Value::String(description));
-    fields
-        .entry("input")
-        .or_insert_with(|| Value::Object(Map::new()));
-
-    Ok((name, Value::Object(fields)))
-}
-
-pub(super) fn lua_key(value: LuaValue) -> Result<String, EngineError> {
-    match value {
-        LuaValue::String(value) => Ok(value.to_str()?.to_string()),
-        LuaValue::Integer(value) => Ok(value.to_string()),
-        LuaValue::Number(value) => Ok(value.to_string()),
-        _ => Err(EngineError::InvalidResult(
-            "tool key must be a string".into(),
-        )),
-    }
-}
-
 /// Translate a table position into the one-based integer keys Lua expects.
 fn lua_index(index: usize) -> Result<i64, EngineError> {
     i64::try_from(index).map_err(|_| EngineError::InvalidResult("table index out of range".into()))
@@ -330,34 +251,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_name_uses_the_key_unless_the_table_names_itself() {
-        let lua = Lua::new();
-        let table = lua.create_table().unwrap();
-        assert_eq!(tool_name(&table, "key").unwrap(), "key");
-        table.set("name", "named").unwrap();
-        assert_eq!(tool_name(&table, "key").unwrap(), "named");
-    }
-
-    #[test]
-    fn tool_named_finds_a_table_by_its_name_and_skips_other_entries() {
-        let lua = Lua::new();
-        let tools = lua.create_table().unwrap();
-
-        let numbered = lua.create_table().unwrap();
-        numbered.set("name", "wanted").unwrap();
-        tools.set(1i64, numbered).unwrap();
-        tools.set("plain", "wanted").unwrap();
-
-        let wanted = lua.create_table().unwrap();
-        wanted.set("name", "wanted").unwrap();
-        tools.set("fallback", wanted.clone()).unwrap();
-
-        let found = tool_named(&tools, "wanted").unwrap().unwrap();
-        assert_eq!(found.to_pointer(), wanted.to_pointer());
-        assert!(tool_named(&tools, "absent").unwrap().is_none());
-    }
-
-    #[test]
     fn lua_index_converts_the_position_exactly() {
         assert_eq!(lua_index(0), Ok(0));
         assert_eq!(lua_index(1), Ok(1));
@@ -511,16 +404,6 @@ mod tests {
             lua_table_to_json(&table, 0),
             Err(EngineError::InvalidResult("sparse Lua array".into()))
         );
-    }
-
-    #[test]
-    fn lua_key_accepts_an_integer_key_at_its_exact_string_form() {
-        assert_eq!(lua_key(LuaValue::Integer(7)), Ok("7".to_owned()));
-    }
-
-    #[test]
-    fn lua_key_accepts_a_float_key_at_its_exact_string_form() {
-        assert_eq!(lua_key(LuaValue::Number(7.5)), Ok("7.5".to_owned()));
     }
 
     #[test]

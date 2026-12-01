@@ -1,20 +1,18 @@
 //! One mlua VM per plugin, bounded by a memory ceiling and a per-call clock.
 //!
-//! The plugin is a Luau table at plugin.luau: named hooks and a tools table.
-//! A hook is a function or a bounded hook table: one handler with `priority`,
-//! `budgetMs`, `onError` and `run`, or an array of such handlers run from
-//! the highest priority down. A handler returns nil to allow or pass on, or a
-//! table with exactly one verdict: allow, deny, rewrite, annotate or drop,
-//! built by the matching `ctx` helper. `ctx.allow()` is the explicit allow
-//! verdict. A runnable returns a JSON-compatible value. Every input crossing
-//! the boundary is converted under a depth and table-size ceiling.
+//! The plugin is a Luau table at plugin.luau. Each named hook is a function
+//! that returns a verdict: nil to allow or pass on, or a table with exactly
+//! one of allow, deny, rewrite, annotate or drop, built by the matching `ctx`
+//! helper. `ctx.allow()` is the explicit allow verdict. Its `tools` table maps
+//! each runnable's name, its key, to a table whose `run` function returns a
+//! JSON-compatible value. Every input crossing the boundary is converted
+//! under a depth and table-size ceiling.
 
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use mlua::{Function, Lua, Table, Value as LuaValue, VmState};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::api::{Invocation, Outcome};
 use crate::require;
@@ -24,8 +22,6 @@ mod capabilities;
 mod clock;
 mod deadline;
 mod errors;
-mod hook_table;
-mod hook_table_decode;
 mod loading;
 mod outcome;
 #[cfg(test)]
@@ -37,10 +33,9 @@ pub use clock::Clock;
 pub use errors::{EngineError, LimitCause, LoadCause};
 
 use deadline::Deadline;
-use errors::MAX_ENTRIES;
 use loading::load_plugin;
 use outcome::decode_outcome;
-use values::{json_to_lua, lua_key, lua_to_json, read_tool, tool_named};
+use values::{json_to_lua, lua_to_json};
 
 // The supported floor for the VM, its sandbox globals, and plugin startup.
 const MIN_MEMORY_BYTES: usize = 16 * 1024 * 1024;
@@ -54,7 +49,7 @@ pub struct Limits {
 
 impl Limits {
     /// Set the Luau allocator ceiling and the budget in milliseconds for
-    /// startup, manifest reads, and each call.
+    /// startup and each call.
     ///
     /// # Errors
     ///
@@ -147,9 +142,8 @@ impl Sandbox {
     pub fn hook(&self, invocation: &Invocation, deadline_ms: u64) -> Result<Outcome, EngineError> {
         let _guard = self.lock_call()?;
         let cap_ms = deadline_ms.min(self.call_deadline_ms);
-        let call_start = self.deadline.micros();
         self.deadline.begin(cap_ms);
-        let outcome = self.run_hook(invocation, cap_ms, call_start);
+        let outcome = self.run_hook(invocation);
         self.deadline.disarm();
         outcome
     }
@@ -158,9 +152,11 @@ impl Sandbox {
     ///
     /// # Errors
     ///
-    /// Returns [`EngineError::UnknownTool`] when no such tool exists,
+    /// Returns [`EngineError::UnknownTool`] when the `tools` table has no
+    /// entry keyed by `name` or that entry has no `run` function,
     /// [`EngineError::Limit`] when the call is bounded,
-    /// [`EngineError::InvalidResult`] when the tool returns malformed content,
+    /// [`EngineError::InvalidResult`] when the `tools` table, the entry or
+    /// its `run` is wrongly typed or the tool returns malformed content,
     /// [`EngineError::Capability`] when a callback error reaches the host,
     /// and [`EngineError::Poisoned`] after a call panics.
     pub fn run(&self, name: &str, input: &Value, deadline_ms: u64) -> Result<Value, EngineError> {
@@ -171,28 +167,7 @@ impl Sandbox {
         result
     }
 
-    /// Read the plugin's name, needs, and array of tool metadata as JSON.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EngineError::InvalidResult`] when the manifest is malformed
-    /// or repeats a tool name, [`EngineError::Limit`] when reading is bounded,
-    /// and [`EngineError::Poisoned`] when a previous call panicked while
-    /// holding the call lock.
-    pub fn manifest(&self) -> Result<Value, EngineError> {
-        let _guard = self.lock_call()?;
-        self.deadline.begin(self.call_deadline_ms);
-        let manifest = self.read_manifest();
-        self.deadline.disarm();
-        manifest
-    }
-
-    fn run_hook(
-        &self,
-        invocation: &Invocation,
-        call_cap_ms: u64,
-        call_start: u128,
-    ) -> Result<Outcome, EngineError> {
+    fn run_hook(&self, invocation: &Invocation) -> Result<Outcome, EngineError> {
         let value = self.plugin.get::<LuaValue>(invocation.hook.as_str())?;
 
         match value {
@@ -204,362 +179,44 @@ impl Sandbox {
 
                 decode_outcome(result)
             }
-            LuaValue::Table(value) => {
-                const RESERVED: [&str; 3] = ["name", "needs", "tools"];
-                let name = invocation.hook.as_str();
-                if RESERVED.contains(&name) {
-                    return Err(EngineError::InvalidResult(format!(
-                        "reserved hook name: {name}"
-                    )));
-                }
-
-                let table = self::hook_table_decode::decode_hook_table(
-                    LuaValue::Table(value),
-                    call_cap_ms,
-                )?;
-
-                Ok(self::hook_table::run_table_inner(
-                    self,
-                    &table,
-                    invocation,
-                    call_cap_ms,
-                    call_start,
-                ))
-            }
-            _ => Err(EngineError::InvalidResult(
-                "hook must be a function or table".into(),
-            )),
+            _ => Err(EngineError::InvalidResult("hook must be a function".into())),
         }
     }
 
     fn run_runnable(&self, name: &str, input: &Value) -> Result<Value, EngineError> {
-        let tools = self
-            .plugin
-            .get::<Option<Table>>("tools")?
-            .ok_or_else(|| EngineError::UnknownTool(name.to_owned()))?;
-        let Some(definition) = tool_named(&tools, name)? else {
-            return Err(EngineError::UnknownTool(name.to_owned()));
-        };
-        let run = definition
-            .get::<Option<Function>>("run")?
-            .ok_or_else(|| EngineError::UnknownTool(name.to_owned()))?;
+        let run = self.find_runnable(name)?;
         let lua_input = json_to_lua(&self.lua, input, 0)?;
         let result = run.call::<LuaValue>((lua_input, self.ctx(&Value::Null)?))?;
 
         lua_to_json(result, 0)
     }
-}
 
-impl Sandbox {
-    fn read_manifest(&self) -> Result<Value, EngineError> {
-        let name = self
-            .plugin
-            .get::<Option<String>>("name")?
-            .unwrap_or_default();
-        if name.is_empty() {
-            return Err(EngineError::InvalidResult("plugin name is empty".into()));
-        }
+    /// Find the `run` function of the tool keyed by `name`, naming any
+    /// wrongly typed step on the way.
+    fn find_runnable(&self, name: &str) -> Result<Function, EngineError> {
+        let unknown = || EngineError::UnknownTool(name.to_owned());
 
-        Ok(json!({
-            "name": name,
-            "needs": self.read_needs()?,
-            "tools": self.read_tools()?,
-        }))
-    }
-
-    fn read_needs(&self) -> Result<Vec<String>, EngineError> {
-        let Some(value) = self.plugin.get::<Option<LuaValue>>("needs")? else {
-            return Ok(Vec::new());
+        let tools = match self.plugin.get::<LuaValue>("tools")? {
+            LuaValue::Nil => return Err(unknown()),
+            LuaValue::Table(tools) => tools,
+            _ => return Err(EngineError::InvalidResult("tools must be a table".into())),
         };
-        let LuaValue::Table(table) = value else {
-            return Err(EngineError::InvalidResult("needs must be an array".into()));
-        };
-        let mut needs = Vec::new();
-        for pair in table.pairs::<LuaValue, LuaValue>() {
-            if needs.len() >= MAX_ENTRIES {
-                return Err(EngineError::Limit(LimitCause::TooManyEntries {
-                    limit: MAX_ENTRIES,
-                }));
-            }
-            let (_, item) = pair?;
-            let need = match item {
-                LuaValue::String(value) => value.to_str()?.to_string(),
-                _ => {
-                    return Err(EngineError::InvalidResult(
-                        "needs must contain strings".into(),
-                    ));
-                }
-            };
-            needs.push(need);
-        }
-        Ok(needs)
-    }
-
-    fn read_tools(&self) -> Result<Vec<Value>, EngineError> {
-        let Some(tools) = self.plugin.get::<Option<Table>>("tools")? else {
-            return Ok(Vec::new());
-        };
-        let mut definitions = Vec::new();
-        let mut seen = HashSet::new();
-        for pair in tools.pairs::<LuaValue, LuaValue>() {
-            if definitions.len() >= MAX_ENTRIES {
-                return Err(EngineError::Limit(LimitCause::TooManyEntries {
-                    limit: MAX_ENTRIES,
-                }));
-            }
-            let (key, value) = pair?;
-            let key = lua_key(key)?;
-            let LuaValue::Table(table) = value else {
-                return Err(EngineError::InvalidResult("tool must be a table".into()));
-            };
-            let (name, definition) = read_tool(&table, &key)?;
-            if name.is_empty() {
-                return Err(EngineError::InvalidResult("empty tool name".into()));
-            }
-            if seen.contains(&name) {
+        let definition = match tools.get::<LuaValue>(name)? {
+            LuaValue::Nil => return Err(unknown()),
+            LuaValue::Table(definition) => definition,
+            _ => {
                 return Err(EngineError::InvalidResult(format!(
-                    "duplicate tool name: {name}"
+                    "tool {name} must be a table"
                 )));
             }
-            seen.insert(name);
-            definitions.push(definition);
+        };
+
+        match definition.get::<LuaValue>("run")? {
+            LuaValue::Nil => Err(unknown()),
+            LuaValue::Function(run) => Ok(run),
+            _ => Err(EngineError::InvalidResult(format!(
+                "tool {name} run must be a function"
+            ))),
         }
-        Ok(definitions)
-    }
-}
-
-#[cfg(test)]
-mod hook_tests {
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use serde_json::{Value, json};
-
-    use crate::api::Invocation;
-
-    use super::clock::{Clock, FakeClock};
-    use super::tests::Scratch;
-    use super::{Capabilities, EngineError, Limits, Outcome, Sandbox};
-
-    const MEMORY: usize = 16 * 1024 * 1024;
-    const DEADLINE_MS: u64 = 1000;
-    const DEADLINE_REASON: &str = "sandbox deadline exceeded";
-    const TIMEOUT_REASON: &str = "hook handler budget exceeded";
-
-    const PLUGIN: &str = r#"
-    return {
-        name = "hook-table",
-        needs = {},
-        tools = {},
-        array = {
-            {
-                run = function(payload, ctx)
-                    return ctx.deny("array verdict")
-                end,
-            },
-        },
-        single = {
-            priority = 3,
-            run = function(payload, ctx)
-                return ctx.deny("single verdict")
-            end,
-        },
-        scalar = 7,
-        spend = {
-            run = function(payload, ctx)
-                ctx.advance(payload.us)
-                return ctx.deny("kept")
-            end,
-        },
-        budgeted = {
-            budgetMs = 5,
-            run = function(payload, ctx)
-                ctx.advance(payload.us)
-                return ctx.deny("kept")
-            end,
-        },
-        low_first = {
-            {
-                priority = 1,
-                run = function(payload, ctx)
-                    return ctx.deny("low first")
-                end,
-            },
-            {
-                priority = 9,
-                run = function(payload, ctx)
-                    return ctx.deny("high second")
-                end,
-            },
-        },
-        high_first = {
-            {
-                priority = 9,
-                run = function(payload, ctx)
-                    return ctx.deny("high first")
-                end,
-            },
-            {
-                priority = 1,
-                run = function(payload, ctx)
-                    return ctx.deny("low second")
-                end,
-            },
-        },
-    }
-    "#;
-
-    fn fixture() -> (Scratch, Arc<FakeClock>, Sandbox) {
-        let scratch = Scratch::new();
-        scratch.write("plugin.luau", PLUGIN);
-        let fake = Arc::new(FakeClock::new());
-        let step = Arc::clone(&fake);
-        let mut capabilities = Capabilities::default();
-        capabilities.insert("advance", move |value: Value| -> Result<Value, String> {
-            let micros = value.as_u64().unwrap_or_default();
-            step.advance(Duration::from_micros(micros));
-            Ok(Value::Null)
-        });
-        let clock: Arc<dyn Clock> = fake.clone();
-        let limits = Limits::new(MEMORY, DEADLINE_MS).expect("valid limits");
-        let sandbox =
-            Sandbox::new(scratch.path(), limits, capabilities, clock).expect("fixture loads");
-
-        (scratch, fake, sandbox)
-    }
-
-    fn call(hook: &str) -> Invocation {
-        Invocation {
-            hook: hook.into(),
-            payload: Value::Null,
-            context: Value::Null,
-        }
-    }
-
-    #[test]
-    fn an_array_hook_reaches_a_verdict() {
-        let (_scratch, _fake, sandbox) = fixture();
-
-        assert_eq!(
-            sandbox.hook(&call("array"), DEADLINE_MS),
-            Ok(Outcome::Deny {
-                reason: "array verdict".into()
-            })
-        );
-    }
-
-    #[test]
-    fn a_single_handler_table_reaches_a_verdict() {
-        let (_scratch, _fake, sandbox) = fixture();
-
-        assert_eq!(
-            sandbox.hook(&call("single"), DEADLINE_MS),
-            Ok(Outcome::Deny {
-                reason: "single verdict".into()
-            })
-        );
-    }
-
-    #[test]
-    fn a_non_function_non_table_hook_names_the_shape() {
-        let (_scratch, _fake, sandbox) = fixture();
-
-        assert_eq!(
-            sandbox.hook(&call("scalar"), DEADLINE_MS),
-            Err(EngineError::InvalidResult(
-                "hook must be a function or table".into()
-            ))
-        );
-    }
-
-    #[test]
-    fn a_reserved_plugin_key_cannot_be_a_hook() {
-        let (_scratch, _fake, sandbox) = fixture();
-
-        assert_eq!(
-            sandbox.hook(&call("tools"), DEADLINE_MS),
-            Err(EngineError::InvalidResult(
-                "reserved hook name: tools".into()
-            ))
-        );
-    }
-
-    #[test]
-    fn a_handler_without_a_budget_uses_the_call_cap() {
-        let (_scratch, _fake, sandbox) = fixture();
-        let mut under = call("spend");
-        under.payload = json!({ "us": 4_999 });
-
-        assert_eq!(
-            sandbox.hook(&under, 5),
-            Ok(Outcome::Deny {
-                reason: "kept".into()
-            })
-        );
-
-        let (_other, _clock, at_cap) = fixture();
-        let mut exact = call("spend");
-        exact.payload = json!({ "us": 5_000 });
-
-        assert_eq!(
-            at_cap.hook(&exact, 5),
-            Ok(Outcome::Deny {
-                reason: DEADLINE_REASON.into()
-            })
-        );
-    }
-
-    #[test]
-    fn a_budget_set_in_the_lua_handler_table_is_honored() {
-        let (_scratch, _clock, sandbox) = fixture();
-        let mut under = call("budgeted");
-        under.payload = json!({ "us": 4_999 });
-
-        assert_eq!(
-            sandbox.hook(&under, 5),
-            Ok(Outcome::Deny {
-                reason: "kept".into()
-            })
-        );
-
-        let (_other, _other_clock, at_cap) = fixture();
-        let mut exact = call("budgeted");
-        exact.payload = json!({ "us": 5_000 });
-
-        assert_eq!(
-            at_cap.hook(&exact, 5),
-            Ok(Outcome::Deny {
-                reason: DEADLINE_REASON.into()
-            })
-        );
-
-        let (_third, _third_clock, own_budget) = fixture();
-        let mut own = call("budgeted");
-        own.payload = json!({ "us": 5_000 });
-
-        assert_eq!(
-            own_budget.hook(&own, 10),
-            Ok(Outcome::Deny {
-                reason: TIMEOUT_REASON.into()
-            })
-        );
-    }
-
-    #[test]
-    fn each_array_handler_is_bound_to_its_own_function_in_priority_order() {
-        let (_scratch, _fake, sandbox) = fixture();
-
-        assert_eq!(
-            sandbox.hook(&call("low_first"), DEADLINE_MS),
-            Ok(Outcome::Deny {
-                reason: "high second".into()
-            })
-        );
-        assert_eq!(
-            sandbox.hook(&call("high_first"), DEADLINE_MS),
-            Ok(Outcome::Deny {
-                reason: "high first".into()
-            })
-        );
     }
 }

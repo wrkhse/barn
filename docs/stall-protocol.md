@@ -14,13 +14,38 @@ tack runs barn as a separate program; its only barn dependency is
 `barn-stall`. tack launches one stall with:
 
 ```sh
-barn stall start --plugin /abs/path/to/plugin --daemon-pid 4321
+barn stall start --plugin /abs/path/to/plugin \
+  --program /abs/path/to/stall --daemon-pid 4321
 ```
 
-`--plugin` is the absolute path of the plugin folder and `--daemon-pid` is
-the pid of the tack daemon. tack finds the binary at `TACK_BARN_BIN`, or beside
-the tack daemon when that is unset. It searches no `PATH`; when the binary is in
+`--plugin` is the absolute path of the plugin folder, `--program` is the
+absolute path of the project's own stall binary, and `--daemon-pid` is the pid
+of the tack daemon. tack finds the barn binary at `TACK_BARN_BIN`, or beside the
+tack daemon when that is unset. It searches no `PATH`; when the binary is in
 neither place, tack refuses with a named deny.
+
+barn canonicalizes `--program`, resolving symlinks, and searches no `PATH` for
+it. It refuses the launch, with the reason on the stdout line, when the program
+is:
+
+| Reason                             | The program is                      |
+| ---------------------------------- | ----------------------------------- |
+| `program path not absolute`        | given as a relative path            |
+| `program missing`                  | not there                           |
+| `program is not a file`            | not a regular file                  |
+| `program not executable`           | a file without an execute bit       |
+| `program has hard links`           | a file with more than one hard link |
+| `program inside a writable folder` | in a folder the stall can write     |
+
+barn runs these checks before launch and barn-exec execs the canonical path;
+another principal that swaps the file, or a folder above it, between the check
+and the exec is outside what the check covers.
+
+The grant's executable is the canonical program. The plugin folder is the
+program's first argument, names the stall, and is the only folder the grant
+reads and writes; a program inside it is refused, since the stall could replace
+it. barn launches the binary unsigned until signed stalls land in
+[barn#113](https://github.com/wrkhse/barn/issues/113).
 
 barn's state lives in `BARN_STATE_DIR`. tack sets it to `<tack state>/barn`;
 a standalone barn defaults to `HOME/.local/state/barn`.

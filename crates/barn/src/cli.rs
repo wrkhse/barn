@@ -2,8 +2,9 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -95,6 +96,9 @@ pub enum StallCommand {
         /// The absolute path of the plugin folder.
         #[arg(long)]
         plugin: PathBuf,
+        /// The absolute path of the project's stall binary, outside every folder the stall can write.
+        #[arg(long)]
+        program: PathBuf,
         /// The tack daemon pid barn allows on `host.sock`.
         #[arg(long)]
         daemon_pid: u32,
@@ -128,9 +132,14 @@ impl CliCommand {
         match self {
             Self::Status => "status".to_owned(),
             Self::Stall { action } => match action {
-                StallCommand::Start { plugin, daemon_pid } => format!(
-                    "stall start --plugin {} --daemon-pid {daemon_pid}",
-                    plugin.display()
+                StallCommand::Start {
+                    plugin,
+                    program,
+                    daemon_pid,
+                } => format!(
+                    "stall start --plugin {} --program {} --daemon-pid {daemon_pid}",
+                    plugin.display(),
+                    program.display()
                 ),
             },
             Self::Stalls { action } => match action {
@@ -162,8 +171,13 @@ pub fn run() -> ExitCode {
 
     match cli.command {
         CliCommand::Stall {
-            action: StallCommand::Start { plugin, daemon_pid },
-        } => match start(&plugin, daemon_pid) {
+            action:
+                StallCommand::Start {
+                    plugin,
+                    program,
+                    daemon_pid,
+                },
+        } => match start(&plugin, &program, daemon_pid) {
             Ok(()) => ExitCode::SUCCESS,
             Err(failure) => {
                 report_failure(&mut io::stdout().lock(), &mut io::stderr().lock(), &failure);
@@ -199,9 +213,24 @@ enum StartError {
     /// `barn-exec` is not beside the running barn binary.
     #[error("barn-exec is not beside the barn executable")]
     HelperMissing,
-    /// The stall runtime is not beside the running barn binary.
-    #[error("barn-luau-stall is not beside the barn executable")]
-    RuntimeMissing,
+    /// The stall program is not an absolute path.
+    #[error("stall program path is not absolute")]
+    ProgramRelative,
+    /// The stall program does not exist.
+    #[error("stall program missing")]
+    ProgramMissing,
+    /// The stall program names something other than a regular file.
+    #[error("stall program is not a regular file")]
+    ProgramNotFile,
+    /// The stall program has no execute permission bit.
+    #[error("stall program is not executable")]
+    ProgramNotExecutable,
+    /// The stall program has more than one hard link.
+    #[error("stall program has more than one hard link")]
+    ProgramHardLinked,
+    /// The stall program sits inside a folder the stall can write.
+    #[error("stall program is inside a writable folder")]
+    ProgramInWritableFolder,
     /// Neither `BARN_STATE_DIR` nor `HOME` is available.
     #[error("state directory is unavailable")]
     StateDirMissing,
@@ -269,7 +298,12 @@ impl StartError {
             Self::PluginName => "plugin folder has no name",
             Self::BinaryDir => "barn executable has no folder",
             Self::HelperMissing => "barn-exec not found",
-            Self::RuntimeMissing => "stall runtime not found",
+            Self::ProgramRelative => "program path not absolute",
+            Self::ProgramMissing => "program missing",
+            Self::ProgramNotFile => "program is not a file",
+            Self::ProgramNotExecutable => "program not executable",
+            Self::ProgramHardLinked => "program has hard links",
+            Self::ProgramInWritableFolder => "program inside a writable folder",
             Self::StateDirMissing => "state directory unavailable",
             Self::RelativeStateDir => "state directory path not absolute",
             Self::RunDirInUse => "stall run directory in use",
@@ -547,14 +581,13 @@ struct Launch {
     daemon_pid: u32,
 }
 
-fn start(plugin: &Path, daemon_pid: u32) -> Result<(), StartFailure> {
+fn start(plugin: &Path, program: &Path, daemon_pid: u32) -> Result<(), StartFailure> {
     let current = env::current_exe().map_err(|source| StartError::Io {
         operation: "finding the barn executable",
         source,
     })?;
     let dir = current.parent().ok_or(StartError::BinaryDir)?;
     let helper = helper_from(dir)?;
-    let program = runtime_from(dir)?;
     let state_dir = state_dir()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -564,7 +597,13 @@ fn start(plugin: &Path, daemon_pid: u32) -> Result<(), StartFailure> {
             source,
         })?;
 
-    runtime.block_on(start_async(plugin, program, daemon_pid, helper, state_dir))
+    runtime.block_on(start_async(
+        plugin,
+        program.to_path_buf(),
+        daemon_pid,
+        helper,
+        state_dir,
+    ))
 }
 
 /// The sandbox helper beside the running binary; no `PATH` search.
@@ -575,17 +614,6 @@ fn helper_from(dir: &Path) -> Result<PathBuf, StartError> {
         Ok(path)
     } else {
         Err(StartError::HelperMissing)
-    }
-}
-
-/// The stall runtime beside the running binary; no `PATH` search.
-fn runtime_from(dir: &Path) -> Result<PathBuf, StartError> {
-    let path = dir.join("barn-luau-stall");
-
-    if path.is_file() {
-        Ok(path)
-    } else {
-        Err(StartError::RuntimeMissing)
     }
 }
 
@@ -771,8 +799,9 @@ fn run_dir_is_live(path: &Path) -> Result<bool, StartError> {
     Ok(false)
 }
 
-/// The runtime is the program; the plugin folder is its first argument and
-/// the only folder the grant covers.
+/// The project's stall binary is the program; the plugin folder is its first
+/// argument and the only folder the grant covers. The program must sit
+/// outside that folder, so the stall cannot rewrite its own binary.
 fn stall_spec(plugin: &Path, program: &Path) -> Result<StallSpec, StartError> {
     if !plugin.is_absolute() {
         return Err(StartError::RelativePlugin);
@@ -792,18 +821,77 @@ fn stall_spec(plugin: &Path, program: &Path) -> Result<StallSpec, StartError> {
         .map(str::to_owned)
         .ok_or(StartError::PluginName)?;
     let folder = plugin.to_path_buf();
+    let write_paths = vec![folder.clone()];
+    let program = stall_program(program, &write_paths)?;
 
     Ok(StallSpec {
         name,
-        program: program.to_path_buf(),
+        program: program.clone(),
         args: vec![folder.clone().into_os_string()],
         grant: Grant {
-            executable: Some(program.to_path_buf()),
-            read_paths: vec![folder.clone()],
-            write_paths: vec![folder],
+            executable: Some(program),
+            read_paths: vec![folder],
+            write_paths,
             network_hosts: Vec::new(),
         },
     })
+}
+
+/// Resolves the stall program and refuses one the stall could replace.
+///
+/// The path must be absolute, name an existing regular file with an execute
+/// bit and a single hard link, and lie outside every writable folder. Every
+/// check runs on the canonical path, so a symlink cannot point the launch into
+/// a writable folder. A hard link outside a writable folder can share its inode
+/// with a file inside one, which the stall could rewrite, and the canonical
+/// path cannot reveal that, so a program with more than one link is refused.
+/// No `PATH` search happens.
+fn stall_program(program: &Path, writable: &[PathBuf]) -> Result<PathBuf, StartError> {
+    if !program.is_absolute() {
+        return Err(StartError::ProgramRelative);
+    }
+
+    let canonical = match program.canonicalize() {
+        Ok(path) => path,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            return Err(StartError::ProgramMissing);
+        }
+        Err(source) => {
+            return Err(StartError::Io {
+                operation: "resolving the stall program",
+                source,
+            });
+        }
+    };
+    let metadata = fs::metadata(&canonical).map_err(|source| StartError::Io {
+        operation: "reading the stall program",
+        source,
+    })?;
+
+    if !metadata.is_file() {
+        return Err(StartError::ProgramNotFile);
+    }
+
+    if metadata.permissions().mode() & 0o111 == 0 {
+        return Err(StartError::ProgramNotExecutable);
+    }
+
+    if metadata.nlink() > 1 {
+        return Err(StartError::ProgramHardLinked);
+    }
+
+    for folder in writable {
+        let folder = folder.canonicalize().map_err(|source| StartError::Io {
+            operation: "resolving a writable folder",
+            source,
+        })?;
+
+        if canonical.starts_with(&folder) {
+            return Err(StartError::ProgramInWritableFolder);
+        }
+    }
+
+    Ok(canonical)
 }
 
 fn write_endpoint(writer: &mut impl Write, endpoint: &HostEndpoint) -> Result<(), StartFailure> {
@@ -910,8 +998,8 @@ mod tests {
         StallSpec, StallWriter, StallsCommand, StartError, StartFailure, Supervisor,
         SupervisorError, drain_reply, drain_stall, endpoint_line, error_line, helper_from,
         idle_event_failure, is_drain_reply, locked_run_dir, opened_run_dir, parked_event_failure,
-        prepare_launch, report_failure, runtime_from, stall_died, stall_spec, start, start_async,
-        state_dir, state_dir_from, write_endpoint, write_endpoint_to, write_line,
+        prepare_launch, report_failure, stall_died, stall_spec, start, start_async, state_dir,
+        state_dir_from, write_endpoint, write_endpoint_to, write_line,
     };
     use crate::supervisor::SOCKET_PATH_MAX;
     use crate::supervisor::spawn_stall_reader;
@@ -919,6 +1007,14 @@ mod tests {
 
     fn short_root(label: &str) -> ScratchRoot {
         ScratchRoot::new(label).expect("a scratch root")
+    }
+
+    /// Writes a stub file at `path` with `mode`, standing in for a stall binary.
+    fn stub_program(path: &Path, mode: u32) -> PathBuf {
+        fs::create_dir_all(path.parent().expect("a parent folder")).expect("a program folder");
+        fs::write(path, b"#!/bin/sh\n").expect("a program file");
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("program permissions");
+        path.to_path_buf()
     }
 
     /// A sink that writes a prefix, then fails, to model a broken stdout.
@@ -954,11 +1050,12 @@ mod tests {
             CliCommand::Stall {
                 action: StallCommand::Start {
                     plugin: PathBuf::from("/opt/plugins/sourcefed"),
+                    program: PathBuf::from("/opt/stalls/sourcefed"),
                     daemon_pid: 4321,
                 },
             }
             .typed(),
-            "stall start --plugin /opt/plugins/sourcefed --daemon-pid 4321"
+            "stall start --plugin /opt/plugins/sourcefed --program /opt/stalls/sourcefed --daemon-pid 4321"
         );
         assert_eq!(
             CliCommand::Stalls {
@@ -984,6 +1081,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("barn-cli-argv-{}", std::process::id()));
         let plugin_dir = root.join("sourcefed");
         fs::create_dir_all(&plugin_dir).expect("a plugin folder");
+        let exe = stub_program(&root.join("bin").join("stall"), 0o755);
 
         let cli = Cli::try_parse_from([
             "barn",
@@ -991,6 +1089,8 @@ mod tests {
             "start",
             "--plugin",
             plugin_dir.to_str().expect("a UTF-8 plugin path"),
+            "--program",
+            exe.to_str().expect("a UTF-8 program path"),
             "--daemon-pid",
             "4321",
         ])
@@ -998,31 +1098,37 @@ mod tests {
         assert_eq!(
             cli.command.typed(),
             format!(
-                "stall start --plugin {} --daemon-pid 4321",
-                plugin_dir.display()
+                "stall start --plugin {} --program {} --daemon-pid 4321",
+                plugin_dir.display(),
+                exe.display()
             )
         );
 
-        let (plugin, daemon_pid) = (match cli.command {
+        let (plugin, program, daemon_pid) = (match cli.command {
             CliCommand::Stall {
-                action: StallCommand::Start { plugin, daemon_pid },
-            } => Some((plugin, daemon_pid)),
+                action:
+                    StallCommand::Start {
+                        plugin,
+                        program,
+                        daemon_pid,
+                    },
+            } => Some((plugin, program, daemon_pid)),
             _ => None,
         })
         .expect("stall start command");
 
         assert_eq!(daemon_pid, 4321);
-        let runtime = PathBuf::from("/usr/local/bin/barn-luau-stall");
-        let spec = stall_spec(&plugin, &runtime).expect("a stall spec");
+        let canonical = exe.canonicalize().expect("a canonical program");
+        let spec = stall_spec(&plugin, &program).expect("a stall spec");
         let folder = plugin_dir;
 
         assert_eq!(spec.name, "sourcefed");
-        assert_eq!(spec.program, runtime);
+        assert_eq!(spec.program, canonical);
         assert_eq!(spec.args, vec![OsString::from(&folder)]);
         assert_eq!(
             spec.grant,
             Grant {
-                executable: Some(runtime),
+                executable: Some(canonical),
                 read_paths: vec![folder.clone()],
                 write_paths: vec![folder],
                 network_hosts: Vec::new(),
@@ -1036,7 +1142,7 @@ mod tests {
         assert_eq!(
             stall_spec(
                 Path::new("plugins/sourcefed"),
-                Path::new("/usr/local/bin/barn-luau-stall"),
+                Path::new("/opt/stalls/sourcefed"),
             )
             .err()
             .map(|error| error.reason()),
@@ -1050,7 +1156,7 @@ mod tests {
         fs::write(&file, "not a folder").expect("a file, not a folder");
 
         assert_eq!(
-            stall_spec(&file, Path::new("/usr/local/bin/barn-luau-stall"))
+            stall_spec(&file, Path::new("/opt/stalls/sourcefed"))
                 .err()
                 .map(|error| error.reason()),
             Some("plugin folder is not a directory")
@@ -1064,23 +1170,131 @@ mod tests {
             std::env::temp_dir().join(format!("barn-plugin-missing-{}", std::process::id()));
 
         assert_eq!(
-            stall_spec(&missing, Path::new("/usr/local/bin/barn-luau-stall"))
+            stall_spec(&missing, Path::new("/opt/stalls/sourcefed"))
                 .err()
                 .map(|error| error.reason()),
             Some("plugin folder missing")
         );
     }
 
+    /// A scratch root holding an existing plugin folder named `sourcefed`.
+    fn plugin_root(label: &str) -> (ScratchRoot, PathBuf) {
+        let root = short_root(label);
+        let plugin = root.join("sourcefed");
+        fs::create_dir_all(&plugin).expect("a plugin folder");
+        (root, plugin)
+    }
+
     #[test]
-    fn a_missing_stall_runtime_is_a_named_failure() {
-        let dir = std::env::temp_dir().join(format!("barn-runtime-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("an empty binary folder");
+    fn a_relative_program_is_a_named_failure() {
+        let (_root, plugin) = plugin_root("prog-rel");
 
         assert_eq!(
-            runtime_from(&dir).err().map(|error| error.reason()),
-            Some("stall runtime not found")
+            stall_spec(&plugin, Path::new("bin/stall"))
+                .err()
+                .map(|error| error.reason()),
+            Some("program path not absolute")
         );
-        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_missing_program_is_a_named_failure() {
+        let (root, plugin) = plugin_root("prog-miss");
+        let program = root.join("bin").join("absent");
+
+        assert_eq!(
+            stall_spec(&plugin, &program)
+                .err()
+                .map(|error| error.reason()),
+            Some("program missing")
+        );
+    }
+
+    #[test]
+    fn a_program_path_through_a_file_is_a_named_io_failure() {
+        let (root, plugin) = plugin_root("prog-notdir");
+        let file = stub_program(&root.join("bin").join("stall"), 0o755);
+        let program = file.join("inner");
+
+        let Some(failure) = stall_spec(&plugin, &program).err() else {
+            panic!("a path through a file is refused")
+        };
+
+        assert_eq!(failure.reason(), "resolving the stall program");
+        let StartError::Io { operation, source } = failure else {
+            panic!("a path through a file is an Io failure")
+        };
+        assert_eq!(operation, "resolving the stall program");
+        assert_eq!(source.kind(), io::ErrorKind::NotADirectory);
+    }
+
+    #[test]
+    fn a_non_executable_program_is_a_named_failure() {
+        let (root, plugin) = plugin_root("prog-mode");
+        let program = stub_program(&root.join("bin").join("stall"), 0o644);
+
+        assert_eq!(
+            stall_spec(&plugin, &program)
+                .err()
+                .map(|error| error.reason()),
+            Some("program not executable")
+        );
+    }
+
+    #[test]
+    fn a_hard_linked_program_is_a_named_failure() {
+        let (root, plugin) = plugin_root("prog-hard");
+        let target = stub_program(&plugin.join("stall"), 0o755);
+        fs::create_dir_all(root.join("bin")).expect("a bin folder");
+        fs::hard_link(&target, root.join("bin").join("stall")).expect("a hard link");
+
+        assert_eq!(
+            stall_spec(&plugin, &root.join("bin").join("stall"))
+                .err()
+                .map(|error| error.reason()),
+            Some("program has hard links")
+        );
+    }
+
+    #[test]
+    fn a_program_inside_the_plugin_folder_is_a_named_failure() {
+        let (_root, plugin) = plugin_root("prog-in");
+        let program = stub_program(&plugin.join("stall"), 0o755);
+
+        assert_eq!(
+            stall_spec(&plugin, &program)
+                .err()
+                .map(|error| error.reason()),
+            Some("program inside a writable folder")
+        );
+    }
+
+    #[test]
+    fn a_symlink_into_the_plugin_folder_is_a_named_failure() {
+        let (root, plugin) = plugin_root("prog-link");
+        let target = stub_program(&plugin.join("stall"), 0o755);
+        let link = root.join("bin").join("link");
+        fs::create_dir_all(root.join("bin")).expect("a bin folder");
+        std::os::unix::fs::symlink(&target, &link).expect("a symlink");
+
+        assert_eq!(
+            stall_spec(&plugin, &link).err().map(|error| error.reason()),
+            Some("program inside a writable folder")
+        );
+    }
+
+    #[test]
+    fn a_directory_program_is_a_named_failure() {
+        let (root, plugin) = plugin_root("prog-dir");
+        let program = root.join("bin");
+        fs::create_dir_all(&program).expect("a bin folder");
+
+        assert_eq!(
+            stall_spec(&plugin, &program)
+                .err()
+                .map(|error| error.reason()),
+            Some("program is not a file")
+        );
     }
 
     #[test]
@@ -1090,12 +1304,13 @@ mod tests {
         fs::create_dir_all(&run_dir).expect("a live run directory");
         let plugin = root.join("plugin").join("sourcefed");
         fs::create_dir_all(&plugin).expect("a plugin folder");
+        let program = stub_program(&root.join("bin").join("stall"), 0o755);
         let lock = File::open(&run_dir).expect("opening the live run directory");
         lock.try_lock().expect("locking the live run directory");
 
         let second = prepare_launch(
             &plugin,
-            Path::new("/usr/local/bin/barn-luau-stall"),
+            &program,
             4321,
             PathBuf::from("/usr/local/bin/barn-exec"),
             root.path().to_path_buf(),
@@ -1115,10 +1330,11 @@ mod tests {
         fs::create_dir_all(&run_dir).expect("an unlocked stale run directory");
         let plugin = root.join("plugin").join("sourcefed");
         fs::create_dir_all(&plugin).expect("a plugin folder");
+        let program = stub_program(&root.join("bin").join("stall"), 0o755);
 
         let launch = prepare_launch(
             &plugin,
-            Path::new("/usr/local/bin/barn-luau-stall"),
+            &program,
             4321,
             PathBuf::from("/usr/local/bin/barn-exec"),
             root.path().to_path_buf(),
@@ -1133,10 +1349,11 @@ mod tests {
         let root = short_root("missing");
         let plugin = root.join("plugin").join("sourcefed");
         fs::create_dir_all(&plugin).expect("a plugin folder");
+        let program = stub_program(&root.join("bin").join("stall"), 0o755);
 
         let launch = prepare_launch(
             &plugin,
-            Path::new("/usr/local/bin/barn-luau-stall"),
+            &program,
             4321,
             PathBuf::from("/usr/local/bin/barn-exec"),
             root.path().to_path_buf(),
@@ -1280,6 +1497,15 @@ mod tests {
             (StartError::PluginName, "plugin folder has no name"),
             (StartError::SocketPath, "socket path not UTF-8"),
             (StartError::BinaryDir, "barn executable has no folder"),
+            (StartError::ProgramRelative, "program path not absolute"),
+            (StartError::ProgramMissing, "program missing"),
+            (StartError::ProgramNotFile, "program is not a file"),
+            (StartError::ProgramNotExecutable, "program not executable"),
+            (StartError::ProgramHardLinked, "program has hard links"),
+            (
+                StartError::ProgramInWritableFolder,
+                "program inside a writable folder",
+            ),
             (
                 StartError::Supervisor(SupervisorError::InvalidName),
                 "stall did not start",
@@ -1316,8 +1542,12 @@ mod tests {
 
     #[test]
     fn start_refuses_when_the_sandbox_helper_is_absent() {
-        let failure = start(Path::new("/opt/plugins/sourcefed"), 4321)
-            .expect_err("a launch without barn-exec must fail");
+        let failure = start(
+            Path::new("/opt/plugins/sourcefed"),
+            Path::new("/opt/stalls/sourcefed"),
+            4321,
+        )
+        .expect_err("a launch without barn-exec must fail");
 
         assert_eq!(failure.error.reason(), "barn-exec not found");
         assert!(!failure.endpoint_written);
@@ -1332,7 +1562,7 @@ mod tests {
         let failure = runtime
             .block_on(start_async(
                 Path::new("plugins/sourcefed"),
-                PathBuf::from("/usr/local/bin/barn-luau-stall"),
+                PathBuf::from("/opt/stalls/sourcefed"),
                 4321,
                 PathBuf::from("/usr/local/bin/barn-exec"),
                 PathBuf::from("/var/lib/barn/state"),
