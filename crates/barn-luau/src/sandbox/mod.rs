@@ -708,6 +708,7 @@ mod hook_tests {
         );
     }
 
+    /// Once the plugin has an `on` table, on.poll is the only poll entry.
     #[test]
     fn a_top_level_poll_is_not_used_when_an_on_table_exists() {
         let plugin = plugin_with(
@@ -721,16 +722,19 @@ mod hook_tests {
         assert_eq!(sandbox.hook(&poll_call(), DEADLINE_MS), Ok(deny("from on")));
     }
 
+    /// An undefined hook is Allow, as for every hook.
     #[test]
-    fn poll_without_an_on_table_or_top_level_handler_allows() {
+    fn an_undefined_poll_hook_keeps_its_existing_allow() {
         let plugin = plugin_with("");
         let (_scratch, _fake, sandbox) = fixture_with(&plugin);
 
         assert_eq!(sandbox.hook(&poll_call(), DEADLINE_MS), Ok(Outcome::Allow));
     }
 
+    /// Compatibility for an existing top-level hook named poll; not a Source SDK
+    /// entry point.
     #[test]
-    fn poll_without_an_on_table_runs_the_top_level_handler() {
+    fn a_top_level_poll_hook_keeps_its_existing_behaviour() {
         let plugin =
             plugin_with(r#"poll = function(payload, ctx) return ctx.deny("top-level poll") end,"#);
         let (_scratch, _fake, sandbox) = fixture_with(&plugin);
