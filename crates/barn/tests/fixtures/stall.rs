@@ -36,6 +36,20 @@ fn reply(frame: &Value) -> Option<(Value, bool)> {
     Some((json!({"jsonrpc":"2.0","id":id,"result":null}), exit))
 }
 
+/// Whether `line` is a frame: newline-terminated and within the protocol's
+/// `MAX_LINE_BYTES` cap.
+const fn is_frame(line: &[u8]) -> bool {
+    matches!(line.last(), Some(&b'\n')) && line.len() <= MAX_LINE_BYTES
+}
+
+/// The bytes of one complete frame, or `None` at a read error, the end of
+/// the stream, or a line that is not a frame. The end of the stream leaves
+/// `line` empty, which is not a frame.
+fn frame(read: std::io::Result<usize>, line: Vec<u8>) -> Option<Vec<u8>> {
+    read.ok()?;
+    is_frame(&line).then_some(line)
+}
+
 fn main() -> ExitCode {
     let (mut reader, _state) = match from_env(BTreeMap::new()) {
         Ok(connected) => connected,
@@ -56,17 +70,15 @@ fn main() -> ExitCode {
 
     for _ in 0..MAX_FRAMES {
         let mut line = Vec::new();
-        let got_bytes = reader
-            .read_until(b'\n', &mut line)
-            .is_ok_and(|count| count != 0);
-        if !got_bytes || line.len() > MAX_LINE_BYTES || line.last() != Some(&b'\n') {
+        let read = reader.read_until(b'\n', &mut line);
+        let Some(line) = frame(read, line) else {
             return ExitCode::SUCCESS;
-        }
+        };
 
-        let Ok(frame) = serde_json::from_slice::<Value>(&line) else {
+        let Ok(message) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
-        let Some((answer, exit)) = reply(&frame) else {
+        let Some((answer, exit)) = reply(&message) else {
             continue;
         };
 
@@ -124,5 +136,61 @@ mod tests {
         let frame = json!({"jsonrpc":"2.0","id":5,"result":null});
 
         assert_eq!(reply(&frame), None);
+    }
+
+    #[test]
+    fn a_newline_terminated_line_at_the_cap_is_a_frame() {
+        let mut line = vec![b'x'; MAX_LINE_BYTES];
+        line[MAX_LINE_BYTES - 1] = b'\n';
+
+        assert!(is_frame(&line));
+    }
+
+    #[test]
+    fn a_newline_terminated_line_over_the_cap_is_not_a_frame() {
+        let mut line = vec![b'x'; MAX_LINE_BYTES + 1];
+        line[MAX_LINE_BYTES] = b'\n';
+
+        assert!(!is_frame(&line));
+    }
+
+    #[test]
+    fn a_line_without_a_newline_is_not_a_frame() {
+        let line = vec![b'x'; MAX_LINE_BYTES];
+
+        assert!(!is_frame(&line));
+    }
+
+    #[test]
+    fn an_empty_line_is_not_a_frame() {
+        assert!(!is_frame(b""));
+    }
+
+    #[test]
+    fn a_short_newline_terminated_line_is_a_frame() {
+        assert!(is_frame(b"{}\n"));
+    }
+
+    #[test]
+    fn a_complete_read_yields_its_frame() {
+        assert_eq!(frame(Ok(3), b"{}\n".to_vec()), Some(b"{}\n".to_vec()));
+    }
+
+    #[test]
+    fn the_end_of_the_stream_yields_no_frame() {
+        assert_eq!(frame(Ok(0), Vec::new()), None);
+    }
+
+    #[test]
+    fn a_read_error_yields_no_frame() {
+        assert_eq!(
+            frame(Err(std::io::Error::other("closed")), b"{}\n".to_vec()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_line_without_a_newline_yields_no_frame() {
+        assert_eq!(frame(Ok(2), b"{}".to_vec()), None);
     }
 }
