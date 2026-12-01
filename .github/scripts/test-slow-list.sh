@@ -6,6 +6,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 extract="$root/.github/scripts/slow-list.sh"
+summary="$root/.github/scripts/slow-list-summary.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 
@@ -15,6 +16,7 @@ die() {
 }
 
 [ -f "$extract" ] || die 'slow-list.sh is missing'
+[ -f "$summary" ] || die 'slow-list-summary.sh is missing'
 
 # A captured nextest log: a fast test, two slow ones (the first still running
 # past its second period), and the decoys that must not reach the list,
@@ -27,7 +29,7 @@ cat > "$tmp/nextest.log" <<'LOG'
         SLOW [] a test logged this
         SLOW [ ] a test logged this
         SLOW [  20.043s] barn-exec::main::barn_restarts_a_crashed_child
-     Summary [  20.048s] 4 tests run: 4 passed, 2 slow, 0 skipped
+     Summary [  20.048s] 4 tests run: 4 passed (2 slow), 0 skipped
 LOG
 cat > "$tmp/expected" <<'EXPECTED'
         SLOW [> 10.000s] barn::cli::a_launched_stall_serves_one_host_connection
@@ -87,3 +89,51 @@ set -e
 [ ! -s "$tmp/missing.actual" ] || die 'a missing log produced slow-list output'
 [ -s "$tmp/missing.err" ] || die 'a missing log produced no diagnostic'
 printf '%s\n' 'ok: a missing log fails instead of publishing an empty list'
+# The summary check accepts the parenthesised count nextest writes and a bare
+# count, and requires a non-empty list only when the count is non-zero.
+cat > "$tmp/real-summary.log" <<'SUMMARY'
+     Summary [  37.014s] 616 tests run: 616 passed (1 slow), 0 skipped
+SUMMARY
+cat > "$tmp/bare-summary.log" <<'SUMMARY'
+     Summary [  20.048s] 4 tests run: 4 passed, 2 slow, 0 skipped
+SUMMARY
+cat > "$tmp/clean-summary.log" <<'SUMMARY'
+     Summary [   0.075s] 2 tests run: 2 passed, 0 skipped
+SUMMARY
+printf '%s\n' 'one slow line' > "$tmp/one.slow"
+: > "$tmp/empty.slow"
+
+if ! bash "$summary" "$tmp/real-summary.log" "$tmp/one.slow" > "$tmp/real-summary.actual"; then
+  die 'a real parenthesised summary with a non-empty list was rejected'
+fi
+if ! diff -u "$tmp/real-summary.log" "$tmp/real-summary.actual" > "$tmp/real-summary.diff"; then
+  cat "$tmp/real-summary.diff" >&2
+  die 'the summary check did not print the summary line'
+fi
+printf '%s\n' 'ok: a real parenthesised slow count with a non-empty list passes'
+
+if bash "$summary" "$tmp/bare-summary.log" "$tmp/empty.slow" >/dev/null 2> "$tmp/bare.err"; then
+  die 'a bare non-zero slow count with an empty list passed'
+fi
+grep -Fq -- '::error::nextest reported 2 slow tests but the extractor produced no lines' "$tmp/bare.err" \
+  || die 'the empty-list error was not the named one'
+printf '%s\n' 'ok: a bare non-zero slow count with an empty list fails by name'
+
+if ! bash "$summary" "$tmp/bare-summary.log" "$tmp/one.slow" >/dev/null; then
+  die 'a bare non-zero slow count with a non-empty list was rejected'
+fi
+printf '%s\n' 'ok: a bare non-zero slow count with a non-empty list passes'
+
+if ! bash "$summary" "$tmp/clean-summary.log" "$tmp/empty.slow" >/dev/null; then
+  die 'a clean summary with an empty list was rejected'
+fi
+printf '%s\n' 'ok: a clean summary with an empty list passes'
+
+: > "$tmp/no-summary.log"
+if bash "$summary" "$tmp/no-summary.log" "$tmp/empty.slow" >/dev/null 2> "$tmp/no-summary.err"; then
+  die 'a missing summary passed'
+fi
+grep -Fq -- '::error::the nextest summary is missing' "$tmp/no-summary.err" \
+  || die 'the missing-summary error was not the named one'
+printf '%s\n' 'ok: a missing summary fails by name'
+
