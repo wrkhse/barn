@@ -1,8 +1,8 @@
 //! One mlua VM per plugin, bounded by a memory ceiling and a per-call clock.
 //!
 //! The plugin is a Luau table at plugin.luau: named hooks and a tools table.
-//! The poll hook is also read from an `on` table: when `on` is present,
-//! `on.poll(ctx)` handles it alone, with the call input on `ctx.input`.
+//! The poll hook is read only from the `on` table: `on.poll(ctx)` handles it,
+//! with the call input on `ctx.input`, and a plugin without `on` is refused.
 //! A hook is a function or a bounded hook table: one handler with `priority`,
 //! `budgetMs`, `onError` and `run`, or an array of such handlers run from
 //! the highest priority down. A handler returns nil to allow or pass on, or a
@@ -53,7 +53,7 @@ const ON: &str = "on";
 /// Plugin keys that are not hooks: the manifest fields, the `on` table and the tools.
 const RESERVED: [&str; 4] = ["name", "needs", ON, "tools"];
 
-/// The hook whose handler is read from the `on` table when one exists.
+/// The hook whose handler is read from the `on` table.
 const POLL: &str = "poll";
 
 /// The host's bounds for a single sandbox.
@@ -198,9 +198,9 @@ impl Sandbox {
         manifest
     }
 
-    /// Run the hook: the `on.poll` handler for poll when `on` exists,
-    /// otherwise the plugin's top-level entry. A table-valued hook with a
-    /// reserved name is refused.
+    /// Run the hook. Poll runs the `on.poll` handler and is refused without
+    /// it; every other hook is looked up as a top-level plugin key. A
+    /// table-valued hook with a reserved name is refused.
     fn run_hook(
         &self,
         invocation: &Invocation,
@@ -209,9 +209,8 @@ impl Sandbox {
     ) -> Result<Outcome, EngineError> {
         let name = invocation.hook.as_str();
 
-        if name == POLL
-            && let Some(handler) = self.on_poll()?
-        {
+        if name == POLL {
+            let handler = self.on_poll()?;
             let result = handler.call::<LuaValue>(self.ctx(&invocation.context)?)?;
 
             return decode_outcome(result);
@@ -254,12 +253,22 @@ impl Sandbox {
         }
     }
 
-    /// Read the `on.poll` handler: `None` when the plugin has no `on` table,
-    /// and a named error when `on` exists but cannot handle poll.
-    fn on_poll(&self) -> Result<Option<Function>, EngineError> {
+    /// Read the `on.poll` handler: a named error when the plugin has no `on`
+    /// table (`poll must be under on` when it defines a top-level `poll`,
+    /// `plugin has no poll handler` when it defines none), or when `on`
+    /// exists but cannot handle poll.
+    fn on_poll(&self) -> Result<Function, EngineError> {
         match self.plugin.get::<LuaValue>(ON)? {
-            LuaValue::Nil => Ok(None),
-            LuaValue::Table(on) => poll_handler(&on).map(Some),
+            LuaValue::Nil => {
+                let message = if self.plugin.get::<LuaValue>(POLL)?.is_nil() {
+                    "plugin has no poll handler"
+                } else {
+                    "poll must be under on"
+                };
+
+                Err(EngineError::InvalidResult(message.into()))
+            }
+            LuaValue::Table(on) => poll_handler(&on),
             _ => Err(EngineError::InvalidResult("on must be a table".into())),
         }
     }
@@ -722,26 +731,51 @@ mod hook_tests {
         assert_eq!(sandbox.hook(&poll_call(), DEADLINE_MS), Ok(deny("from on")));
     }
 
-    /// An undefined hook is Allow, as for every hook.
+    /// A plugin with neither an `on` table nor a top-level poll is refused by name.
     #[test]
-    fn an_undefined_poll_hook_keeps_its_existing_allow() {
+    fn a_plugin_without_poll_is_refused_by_name() {
         let plugin = plugin_with("");
-        let (_scratch, _fake, sandbox) = fixture_with(&plugin);
-
-        assert_eq!(sandbox.hook(&poll_call(), DEADLINE_MS), Ok(Outcome::Allow));
-    }
-
-    /// Compatibility for an existing top-level hook named poll; not a Source SDK
-    /// entry point.
-    #[test]
-    fn a_top_level_poll_hook_keeps_its_existing_behaviour() {
-        let plugin =
-            plugin_with(r#"poll = function(payload, ctx) return ctx.deny("top-level poll") end,"#);
         let (_scratch, _fake, sandbox) = fixture_with(&plugin);
 
         assert_eq!(
             sandbox.hook(&poll_call(), DEADLINE_MS),
-            Ok(deny("top-level poll"))
+            invalid("plugin has no poll handler")
+        );
+    }
+
+    /// A top-level poll function without an `on` table is refused for poll.
+    #[test]
+    fn a_top_level_poll_is_refused_as_not_under_on() {
+        let plugin = plugin_with(r#"poll = function(payload, ctx) return ctx.deny("x") end,"#);
+        let (_scratch, _fake, sandbox) = fixture_with(&plugin);
+
+        assert_eq!(
+            sandbox.hook(&poll_call(), DEADLINE_MS),
+            invalid("poll must be under on")
+        );
+    }
+
+    /// A non-function top-level poll without an `on` table is refused for poll.
+    #[test]
+    fn a_non_function_top_level_poll_is_refused_as_not_under_on() {
+        let plugin = plugin_with("poll = 7,");
+        let (_scratch, _fake, sandbox) = fixture_with(&plugin);
+
+        assert_eq!(
+            sandbox.hook(&poll_call(), DEADLINE_MS),
+            invalid("poll must be under on")
+        );
+    }
+
+    /// A non-poll hook that the plugin does not define is Allow.
+    #[test]
+    fn an_undefined_non_poll_hook_is_allowed() {
+        let plugin = plugin_with("");
+        let (_scratch, _fake, sandbox) = fixture_with(&plugin);
+
+        assert_eq!(
+            sandbox.hook(&call("Undefined"), DEADLINE_MS),
+            Ok(Outcome::Allow)
         );
     }
 

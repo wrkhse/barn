@@ -16,11 +16,11 @@ flowchart LR
 - `mod.rs`: `Sandbox` and its public API (`new`, `hook`, `run`,
   `manifest`), the runners `run_hook` and `run_runnable`, and the
   `on.poll` dispatch: `run_hook` runs the `on.poll` handler for the poll
-  hook (`on_poll`) and looks every other hook up as a top-level plugin
-  key. Also the reserved
-  plugin keys, which a table-valued hook may not use, and the manifest
-  readers `read_manifest`, `read_needs` and `read_tools`. Declares the
-  modules and re-exports the public types.
+  hook (`on_poll`), refuses a poll without it, and looks every other hook
+  up as a top-level plugin key. Also the reserved plugin keys, which a
+  table-valued hook may not use, and the manifest readers `read_manifest`,
+  `read_needs` and `read_tools`. Declares the modules and re-exports the
+  public types.
 - `errors.rs`: `MAX_DEPTH`, `MAX_ENTRIES`, `LimitCause`, `LoadCause`
   and `EngineError`, with their display, error and `mlua::Error` impls.
 - `clock.rs`: the injected `Clock`, `FakeClock` and `TickingClock`, the

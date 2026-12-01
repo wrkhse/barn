@@ -125,8 +125,11 @@ return {
   `reserved hook name: <name>`. A reserved name with no value is allowed, as
   any undefined hook is.
 - `on` serves `poll` only. Its handler returns a verdict as any hook does.
-- A poll refused with `on must be a table`, `on has no poll handler` or
-  `on.poll must be a function` is an `invalid_result` error.
+- A poll with no `on` table is refused as `poll must be under on` when the
+  plugin defines a top-level `poll`, and as `plugin has no poll handler`
+  when it defines none. A poll refused with `on must be a table`,
+  `on has no poll handler` or `on.poll must be a function` is likewise an
+  `invalid_result` error.
 
 The manifest contains the plugin's `name`, `needs`, and a `tools` array.
 Tool entries carry their name and other non-function fields.

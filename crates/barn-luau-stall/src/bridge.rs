@@ -256,6 +256,7 @@ mod tests {
 
     const POLL_PLUGIN: &str = "return { name = 'bridge-poll', on = { poll = function(ctx) return ctx.annotate({ repo = ctx.input.config.repo }) end }, tools = {} }";
     const ALLOW_POLL_PLUGIN: &str = "return { name = 'bridge-poll-allow', on = { poll = function(ctx) return ctx.allow() end }, tools = {} }";
+    const TOP_LEVEL_POLL_PLUGIN: &str = "return { name = 'bridge-top-poll', poll = function(payload, ctx) return ctx.allow() end, tools = {} }";
     const ON_NO_POLL_PLUGIN: &str = "return { name = 'bridge-on-empty', on = {}, tools = {} }";
     const ON_NUMBER_PLUGIN: &str = "return { name = 'bridge-on-number', on = 7, tools = {} }";
     const POLL_NUMBER_PLUGIN: &str =
@@ -940,13 +941,18 @@ mod tests {
     }
 
     #[test]
-    fn a_poll_with_no_on_table_and_no_top_level_poll_is_allowed() {
+    fn a_poll_to_a_plugin_without_poll_is_refused_by_name() {
         assert_eq!(
             answer(PLUGIN, hook_request(41, "poll", json!({}))),
-            Reply::Hook {
-                id: 41,
-                outcome: Outcome::Allow,
-            }
+            invalid_result(41, "plugin has no poll handler")
+        );
+    }
+
+    #[test]
+    fn a_top_level_poll_is_refused_as_not_under_on() {
+        assert_eq!(
+            answer(TOP_LEVEL_POLL_PLUGIN, hook_request(42, "poll", json!({}))),
+            invalid_result(42, "poll must be under on")
         );
     }
 

@@ -339,8 +339,10 @@ sandbox's depth and entry limits, so an input under the cap can still be refused
 as a limit error. The stall runs the plugin's `on.poll` handler as `poll(ctx)`
 with `ctx.input` set to `call.input`, and answers with the same hook outcome
 shape and the same `id`. `on` is a reserved plugin key, so no hook can be named
-`on`. `Request` and `Reply` are non-exhaustive: a host or a stall matches them
-with a wildcard arm.
+`on`. A poll to a plugin with no `on` table is refused as `invalid_result`: with
+the message `poll must be under on` when the plugin defines a top-level `poll`,
+and `plugin has no poll handler` when it defines none. `Request` and `Reply`
+are non-exhaustive: a host or a stall matches them with a wildcard arm.
 
 A hook request may carry `_meta` with a W3C `traceparent` and `tracestate`. It is
 data only: the stall learns where the call came from, and no field there grants
