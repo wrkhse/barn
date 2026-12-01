@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use barn_stall::{Content, FRAMED_VERSION, Meta, Outcome, Reply, Request};
+use barn_stall::{Content, FRAMED_VERSION, Meta, Outcome, Reply, Request, ToolCall};
 use serde_json::Value;
 
 const FRAMES: &str = include_str!("../fixtures/frames.jsonl");
@@ -38,7 +38,7 @@ fn replies() -> Option<Vec<Reply>> {
 #[test]
 fn every_fixture_line_round_trips() {
     let wires = wires().expect("fixture frames");
-    assert_eq!(wires.len(), 18);
+    assert_eq!(wires.len(), 20);
 
     for (index, wire) in wires.iter().enumerate() {
         if index % 2 == 0 {
@@ -304,7 +304,56 @@ fn every_request_carries_the_framed_version() {
             Request::Hook { version, .. } | Request::Tool { version, .. } => {
                 assert_eq!(version, FRAMED_VERSION);
             }
+            other => panic!("an unexpected request frame: {other:?}"),
         }
+    }
+}
+
+/// A poll hook carries the source's config and cursor as its input, and its
+/// reply repeats the id.
+#[test]
+fn the_poll_pair_carries_its_input_and_the_same_id() {
+    let requests = requests().expect("request frames");
+    let replies = replies().expect("reply frames");
+
+    let fields = serde_json::json!({"repo": "x/y"});
+
+    assert_eq!(
+        requests[9],
+        Request::Hook {
+            id: 10,
+            version: FRAMED_VERSION,
+            hook: "poll".to_owned(),
+            call: ToolCall {
+                tool: "sourcefed".to_owned(),
+                name: "github-issues".to_owned(),
+                input: serde_json::json!({"config": {"repo": "x/y"}, "cursor": null}),
+                session_id: None,
+            },
+            _meta: None,
+        }
+    );
+    assert_eq!(
+        replies[9],
+        Reply::Hook {
+            id: 10,
+            outcome: Outcome::Annotate {
+                fields: fields.as_object().expect("a JSON object").clone(),
+            },
+        }
+    );
+}
+
+/// A reply pairs with its request by the id both report.
+#[test]
+fn every_fixture_pair_agrees_on_its_id() {
+    let requests = requests().expect("request frames");
+    let replies = replies().expect("reply frames");
+
+    assert_eq!(requests.len(), replies.len());
+
+    for (request, reply) in requests.iter().zip(&replies) {
+        assert_eq!(request.id(), reply.id());
     }
 }
 

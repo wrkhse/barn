@@ -5,6 +5,10 @@
 //! decide; a tool frame asks the stall to run one. The stall answers a hook
 //! with an outcome, a tool with content, and either with an error.
 //!
+//! A hook named `poll` asks the stall to run the plugin's `on.poll` handler
+//! with `call.input` as `ctx.input`. It is answered with the same outcome shape
+//! as any other hook.
+//!
 //! These frames ride the connection barn brokers. They are a contract of their
 //! own, versioned by [`FRAMED_VERSION`], and are distinct from the stall
 //! protocol's JSON-RPC messages in [`crate::protocol`].
@@ -23,7 +27,11 @@ pub const FRAMED_VERSION: u32 = 1;
 /// The `type` tag picks the variant. A hook asks the stall to decide a tool
 /// call; a tool asks it to run one. Both carry a version and an id, and a reply
 /// repeats the id so tack can pair the two.
+///
+/// The enum is non-exhaustive: hosts and stalls match it with a wildcard arm,
+/// so a later frame kind is not a breaking change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Request {
     /// A tool call for the stall to allow, deny, rewrite, annotate or drop.
@@ -51,12 +59,26 @@ pub enum Request {
     },
 }
 
+impl Request {
+    /// The id the matching reply repeats.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        match self {
+            Self::Hook { id, .. } | Self::Tool { id, .. } => *id,
+        }
+    }
+}
+
 /// The frame a stall sends back.
 ///
 /// The `type` tag picks the variant, and every variant repeats the request's
 /// id. A hook carries the decision, a tool its result, and an error the reason
 /// the stall could not answer.
+///
+/// The enum is non-exhaustive: hosts and stalls match it with a wildcard arm,
+/// so a later reply kind is not a breaking change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Reply {
     /// The decision for a hook request.
@@ -82,6 +104,16 @@ pub enum Reply {
         /// The human-readable reason.
         message: String,
     },
+}
+
+impl Reply {
+    /// The id of the request this answers.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        match self {
+            Self::Hook { id, .. } | Self::Tool { id, .. } | Self::Error { id, .. } => *id,
+        }
+    }
 }
 
 /// The tool call a hook decides on or a tool request runs.
@@ -179,5 +211,72 @@ mod tests {
         assert_eq!(back[0].text, "first line");
         assert_eq!(back[1].kind, "text");
         assert_eq!(back[1].text, "second line");
+    }
+
+    fn call() -> ToolCall {
+        ToolCall {
+            tool: "notes".to_owned(),
+            name: "read".to_owned(),
+            input: serde_json::Value::Null,
+            session_id: None,
+        }
+    }
+
+    #[test]
+    fn a_hook_request_reports_its_id() {
+        let request = Request::Hook {
+            id: 11,
+            version: FRAMED_VERSION,
+            hook: "poll".to_owned(),
+            call: call(),
+            _meta: None,
+        };
+
+        assert_eq!(request.id(), 11);
+    }
+
+    #[test]
+    fn a_tool_request_reports_its_id() {
+        let request = Request::Tool {
+            id: 12,
+            version: FRAMED_VERSION,
+            call: call(),
+        };
+
+        assert_eq!(request.id(), 12);
+    }
+
+    #[test]
+    fn a_hook_reply_reports_its_id() {
+        let reply = Reply::Hook {
+            id: 13,
+            outcome: Outcome::Allow,
+        };
+
+        assert_eq!(reply.id(), 13);
+    }
+
+    #[test]
+    fn a_tool_reply_reports_its_id() {
+        let reply = Reply::Tool {
+            id: 14,
+            content: Content {
+                kind: "text".to_owned(),
+                text: "done".to_owned(),
+            },
+        };
+
+        assert_eq!(reply.id(), 14);
+    }
+
+    #[test]
+    fn an_error_reply_reports_its_id() {
+        let reply = Reply::Error {
+            id: 15,
+            error: "input_limit".to_owned(),
+            message: "poll input exceeds 65536 bytes".to_owned(),
+        };
+
+        assert_eq!(reply.id(), 15);
     }
 }

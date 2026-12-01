@@ -16,3 +16,5 @@
 {"type":"hook","id":8,"outcome":"allow"}
 {"type":"hook","id":9,"version":1,"hook":"PreToolUse","call":{"tool":"bash","name":"run","input":{"command":"echo state"}},"_meta":{"tracestate":"congo=t61rcWkgMzE"}}
 {"type":"hook","id":9,"outcome":"allow"}
+{"type":"hook","id":10,"version":1,"hook":"poll","call":{"tool":"sourcefed","name":"github-issues","input":{"config":{"repo":"x/y"},"cursor":null}}}
+{"type":"hook","id":10,"outcome":{"annotate":{"fields":{"repo":"x/y"}}}}

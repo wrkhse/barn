@@ -332,6 +332,16 @@ replaces a call's input for any tool. `annotate` carries `fields`, a JSON object
 keyed by name, such as `{"chauffeurTriaged": true}`, that travels with the
 delivered event. `allow` and `drop` carry no payload.
 
+A hook named `poll` asks the stall to poll a source. Its `call.input` holds the
+source's `config` and `cursor`, at most 64 KiB serialised; one byte over is
+refused as the error `input_limit`. The input is also converted under the
+sandbox's depth and entry limits, so an input under the cap can still be refused
+as a limit error. The stall runs the plugin's `on.poll` handler as `poll(ctx)`
+with `ctx.input` set to `call.input`, and answers with the same hook outcome
+shape and the same `id`. `on` is a reserved plugin key, so no hook can be named
+`on`. `Request` and `Reply` are non-exhaustive: a host or a stall matches them
+with a wildcard arm.
+
 A hook request may carry `_meta` with a W3C `traceparent` and `tracestate`. It is
 data only: the stall learns where the call came from, and no field there grants
 access to a tool or a session.

@@ -1,6 +1,8 @@
 //! One mlua VM per plugin, bounded by a memory ceiling and a per-call clock.
 //!
 //! The plugin is a Luau table at plugin.luau: named hooks and a tools table.
+//! The poll hook is also read from an `on` table: when `on` is present,
+//! `on.poll(ctx)` handles it alone, with the call input on `ctx.input`.
 //! A hook is a function or a bounded hook table: one handler with `priority`,
 //! `budgetMs`, `onError` and `run`, or an array of such handlers run from
 //! the highest priority down. A handler returns nil to allow or pass on, or a
@@ -44,6 +46,15 @@ use values::{json_to_lua, lua_key, lua_to_json, read_tool, tool_named};
 
 // The supported floor for the VM, its sandbox globals, and plugin startup.
 const MIN_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+
+/// The plugin key holding handlers that take only `ctx`.
+const ON: &str = "on";
+
+/// Plugin keys that are not hooks: the manifest fields, the `on` table and the tools.
+const RESERVED: [&str; 4] = ["name", "needs", ON, "tools"];
+
+/// The hook whose handler is read from the `on` table when one exists.
+const POLL: &str = "poll";
 
 /// The host's bounds for a single sandbox.
 #[derive(Debug, Clone, Copy)]
@@ -187,13 +198,30 @@ impl Sandbox {
         manifest
     }
 
+    /// Run the hook: refuse a reserved name, then the `on.poll` handler for
+    /// poll when `on` exists, otherwise the plugin's top-level entry.
     fn run_hook(
         &self,
         invocation: &Invocation,
         call_cap_ms: u64,
         call_start: u128,
     ) -> Result<Outcome, EngineError> {
-        let value = self.plugin.get::<LuaValue>(invocation.hook.as_str())?;
+        let name = invocation.hook.as_str();
+        if RESERVED.contains(&name) {
+            return Err(EngineError::InvalidResult(format!(
+                "reserved hook name: {name}"
+            )));
+        }
+
+        if name == POLL
+            && let Some(handler) = self.on_poll()?
+        {
+            let result = handler.call::<LuaValue>(self.ctx(&invocation.context)?)?;
+
+            return decode_outcome(result);
+        }
+
+        let value = self.plugin.get::<LuaValue>(name)?;
 
         match value {
             LuaValue::Nil => Ok(Outcome::Allow),
@@ -205,14 +233,6 @@ impl Sandbox {
                 decode_outcome(result)
             }
             LuaValue::Table(value) => {
-                const RESERVED: [&str; 3] = ["name", "needs", "tools"];
-                let name = invocation.hook.as_str();
-                if RESERVED.contains(&name) {
-                    return Err(EngineError::InvalidResult(format!(
-                        "reserved hook name: {name}"
-                    )));
-                }
-
                 let table = self::hook_table_decode::decode_hook_table(
                     LuaValue::Table(value),
                     call_cap_ms,
@@ -232,6 +252,16 @@ impl Sandbox {
         }
     }
 
+    /// Read the `on.poll` handler: `None` when the plugin has no `on` table,
+    /// and a named error when `on` exists but cannot handle poll.
+    fn on_poll(&self) -> Result<Option<Function>, EngineError> {
+        match self.plugin.get::<LuaValue>(ON)? {
+            LuaValue::Nil => Ok(None),
+            LuaValue::Table(on) => poll_handler(&on).map(Some),
+            _ => Err(EngineError::InvalidResult("on must be a table".into())),
+        }
+    }
+
     fn run_runnable(&self, name: &str, input: &Value) -> Result<Value, EngineError> {
         let tools = self
             .plugin
@@ -247,6 +277,18 @@ impl Sandbox {
         let result = run.call::<LuaValue>((lua_input, self.ctx(&Value::Null)?))?;
 
         lua_to_json(result, 0)
+    }
+}
+
+/// Read the poll handler from an `on` table: a named error when it is
+/// missing or is not a function.
+fn poll_handler(on: &Table) -> Result<Function, EngineError> {
+    match on.get::<LuaValue>(POLL)? {
+        LuaValue::Function(handler) => Ok(handler),
+        LuaValue::Nil => Err(EngineError::InvalidResult("on has no poll handler".into())),
+        _ => Err(EngineError::InvalidResult(
+            "on.poll must be a function".into(),
+        )),
     }
 }
 
@@ -333,7 +375,7 @@ mod hook_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use serde_json::{Value, json};
+    use serde_json::{Map, Value, json};
 
     use crate::api::Invocation;
 
@@ -410,8 +452,17 @@ mod hook_tests {
     "#;
 
     fn fixture() -> (Scratch, Arc<FakeClock>, Sandbox) {
+        fixture_with(PLUGIN)
+    }
+
+    /// A plugin with the standard manifest fields and the given extra keys.
+    fn plugin_with(body: &str) -> String {
+        format!("return {{ name = \"poll-plugin\", needs = {{}}, tools = {{}},\n{body}\n}}")
+    }
+
+    fn fixture_with(plugin: &str) -> (Scratch, Arc<FakeClock>, Sandbox) {
         let scratch = Scratch::new();
-        scratch.write("plugin.luau", PLUGIN);
+        scratch.write("plugin.luau", plugin);
         let fake = Arc::new(FakeClock::new());
         let step = Arc::clone(&fake);
         let mut capabilities = Capabilities::default();
@@ -434,6 +485,27 @@ mod hook_tests {
             payload: Value::Null,
             context: Value::Null,
         }
+    }
+
+    fn poll_call() -> Invocation {
+        Invocation {
+            hook: "poll".into(),
+            payload: Value::Null,
+            context: json!({
+                "tool": "sourcefed",
+                "input": { "config": { "repo": "x/y" }, "cursor": null },
+            }),
+        }
+    }
+
+    fn deny(reason: &str) -> Result<Outcome, EngineError> {
+        Ok(Outcome::Deny {
+            reason: reason.into(),
+        })
+    }
+
+    fn invalid(message: &str) -> Result<Outcome, EngineError> {
+        Err(EngineError::InvalidResult(message.into()))
     }
 
     #[test]
@@ -561,5 +633,154 @@ mod hook_tests {
                 reason: "high first".into()
             })
         );
+    }
+
+    #[test]
+    fn the_on_poll_handler_runs_and_sees_the_call_input() {
+        let plugin = plugin_with(
+            r#"on = {
+                poll = function(ctx)
+                    return ctx.annotate({ repo = ctx.input.config.repo })
+                end,
+            },"#,
+        );
+        let (_scratch, _fake, sandbox) = fixture_with(&plugin);
+        let mut fields = Map::new();
+        fields.insert("repo".into(), json!("x/y"));
+
+        assert_eq!(
+            sandbox.hook(&poll_call(), DEADLINE_MS),
+            Ok(Outcome::Annotate { fields })
+        );
+    }
+
+    #[test]
+    fn the_on_poll_handler_takes_only_ctx_and_ignores_the_payload() {
+        let plugin = plugin_with(
+            r#"on = {
+                poll = function(ctx)
+                    return ctx.deny(type(ctx.tool) .. ":" .. ctx.tool)
+                end,
+            },"#,
+        );
+        let (_scratch, _fake, sandbox) = fixture_with(&plugin);
+        let mut invocation = poll_call();
+        invocation.payload = json!("ignored");
+
+        assert_eq!(
+            sandbox.hook(&invocation, DEADLINE_MS),
+            deny("string:sourcefed")
+        );
+    }
+
+    #[test]
+    fn an_on_table_without_a_poll_key_is_refused() {
+        let plugin = plugin_with("on = { other = function() end },");
+        let (_scratch, _fake, sandbox) = fixture_with(&plugin);
+
+        assert_eq!(
+            sandbox.hook(&poll_call(), DEADLINE_MS),
+            invalid("on has no poll handler")
+        );
+    }
+
+    #[test]
+    fn an_on_value_that_is_not_a_table_is_refused_for_poll() {
+        let plugin = plugin_with("on = 7,");
+        let (_scratch, _fake, sandbox) = fixture_with(&plugin);
+
+        assert_eq!(
+            sandbox.hook(&poll_call(), DEADLINE_MS),
+            invalid("on must be a table")
+        );
+    }
+
+    #[test]
+    fn an_on_poll_value_that_is_not_a_function_is_refused() {
+        let plugin = plugin_with("on = { poll = 7 },");
+        let (_scratch, _fake, sandbox) = fixture_with(&plugin);
+
+        assert_eq!(
+            sandbox.hook(&poll_call(), DEADLINE_MS),
+            invalid("on.poll must be a function")
+        );
+    }
+
+    #[test]
+    fn a_top_level_poll_is_not_used_when_an_on_table_exists() {
+        let plugin = plugin_with(
+            r#"on = {
+                poll = function(ctx) return ctx.deny("from on") end,
+            },
+            poll = function(payload, ctx) return ctx.deny("from top") end,"#,
+        );
+        let (_scratch, _fake, sandbox) = fixture_with(&plugin);
+
+        assert_eq!(sandbox.hook(&poll_call(), DEADLINE_MS), deny("from on"));
+    }
+
+    #[test]
+    fn poll_without_an_on_table_or_top_level_handler_allows() {
+        let plugin = plugin_with("");
+        let (_scratch, _fake, sandbox) = fixture_with(&plugin);
+
+        assert_eq!(sandbox.hook(&poll_call(), DEADLINE_MS), Ok(Outcome::Allow));
+    }
+
+    #[test]
+    fn poll_without_an_on_table_runs_the_top_level_handler() {
+        let plugin =
+            plugin_with(r#"poll = function(payload, ctx) return ctx.deny("top-level poll") end,"#);
+        let (_scratch, _fake, sandbox) = fixture_with(&plugin);
+
+        assert_eq!(
+            sandbox.hook(&poll_call(), DEADLINE_MS),
+            deny("top-level poll")
+        );
+    }
+
+    #[test]
+    fn a_non_poll_hook_runs_its_top_level_handler_beside_an_on_table() {
+        let plugin = plugin_with(
+            r#"on = {
+                poll = function(ctx) return ctx.deny("from on") end,
+            },
+            PreToolUse = function(payload, ctx) return ctx.deny("from hook") end,"#,
+        );
+        let (_scratch, _fake, sandbox) = fixture_with(&plugin);
+
+        assert_eq!(
+            sandbox.hook(&call("PreToolUse"), DEADLINE_MS),
+            deny("from hook")
+        );
+    }
+
+    #[test]
+    fn the_manifest_keys_and_on_cannot_be_hooks() {
+        let plugin = plugin_with(
+            r#"on = {
+                poll = function(ctx) return ctx.deny("from on") end,
+            },"#,
+        );
+        let (_scratch, _fake, sandbox) = fixture_with(&plugin);
+
+        for name in ["name", "needs", "on"] {
+            assert_eq!(
+                sandbox.hook(&call(name), DEADLINE_MS),
+                invalid(&format!("reserved hook name: {name}"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_hook_called_with_no_host_input_has_no_ctx_input() {
+        let plugin = plugin_with(
+            r#"probe = function(payload, ctx)
+                return ctx.deny(tostring(ctx.input == nil))
+            end,"#,
+        );
+        let (_scratch, _fake, sandbox) = fixture_with(&plugin);
+
+        assert_eq!(sandbox.hook(&call("probe"), DEADLINE_MS), deny("true"));
     }
 }

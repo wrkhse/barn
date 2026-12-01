@@ -76,6 +76,11 @@ return {
         end
         return nil
     end,
+    on = {
+        poll = function(ctx)
+            return ctx.annotate({ repo = ctx.input.config.repo })
+        end,
+    },
     tools = {
         read = { name = "read", run = function() return content end },
         notes = { name = "notes", run = function() return content end },
@@ -127,6 +132,47 @@ return {
     tools = {},
 }
 "#;
+
+/// A plugin whose poll handler denies with the cursor it was given, so the
+/// reply proves the frame's input reached `ctx.input`.
+const POLL_CURSOR_PLUGIN: &str = r#"
+return {
+    name = "poll-cursor",
+    PreToolUse = function(payload, ctx)
+        return nil
+    end,
+    on = {
+        poll = function(ctx)
+            return ctx.deny(ctx.input.cursor)
+        end,
+    },
+    tools = {},
+}
+"#;
+
+/// A plugin with an `on` table that has no poll handler.
+const ON_NO_POLL_PLUGIN: &str = r#"
+return {
+    name = "on-no-poll",
+    on = {},
+    tools = {},
+}
+"#;
+
+/// The most serialised bytes a poll's input may carry.
+const POLL_INPUT_CAP: usize = 64 * 1024;
+
+/// A poll hook frame carrying `input` as its call input.
+fn poll_frame(id: u64, input: &Value) -> String {
+    json!({
+        "type": "hook",
+        "id": id,
+        "version": 1,
+        "hook": "poll",
+        "call": { "tool": "sourcefed", "name": "github-issues", "input": input },
+    })
+    .to_string()
+}
 
 fn control_hook(id: u64) -> String {
     json!({
@@ -293,7 +339,7 @@ async fn assert_next_hook_verdict(peer: &mut Peer, id: u64, input: Value) -> Res
 #[tokio::test]
 async fn every_fixture_pair_travels_through_serve() {
     let frames = wires().expect("fixture frames");
-    assert_eq!(frames.len(), 18);
+    assert_eq!(frames.len(), 20);
     let mut peer = peer().expect("a peer");
 
     for pair in frames.as_chunks::<2>().0 {
@@ -438,6 +484,105 @@ async fn a_malformed_line_is_named() {
     let error = peer.json().await.expect("a malformed error line");
     assert_eq!(
         error,
+        json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": {
+                "code": DENIED_CODE,
+                "message": "denied",
+                "data": {"reason": BAD_FRAME},
+            },
+        })
+    );
+
+    let outcome = finish(peer.task).await.expect("serve stops");
+    assert!(matches!(outcome, Err(ServeError::Malformed(_))));
+}
+
+#[tokio::test]
+async fn a_poll_over_serve_runs_on_poll_with_the_frame_input() {
+    let mut peer = peer_with(POLL_CURSOR_PLUGIN, CALL_MS).expect("a peer");
+    let input = json!({ "config": { "repo": "x/y" }, "cursor": "c1" });
+    peer.send(&poll_frame(60, &input))
+        .await
+        .expect("send the poll");
+
+    assert_eq!(
+        peer.reply().await.expect("a reply"),
+        Reply::Hook {
+            id: 60,
+            outcome: Outcome::Deny {
+                reason: "c1".into(),
+            },
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_poll_input_one_byte_over_the_cap_is_refused_as_input_limit_over_serve() {
+    let mut peer = peer_with(POLL_CURSOR_PLUGIN, CALL_MS).expect("a peer");
+    // `{"pad":""}` is ten bytes, so the padding makes the input one over the cap.
+    let pad = POLL_INPUT_CAP.saturating_sub(9);
+    let input = json!({ "pad": "x".repeat(pad) });
+    assert_eq!(
+        serde_json::to_vec(&input)
+            .expect("the input serialises")
+            .len(),
+        POLL_INPUT_CAP.saturating_add(1)
+    );
+    peer.send(&poll_frame(61, &input))
+        .await
+        .expect("send the oversize poll");
+
+    assert_eq!(
+        peer.reply().await.expect("a reply"),
+        Reply::Error {
+            id: 61,
+            error: "input_limit".into(),
+            message: "poll input exceeds 65536 bytes".into(),
+        }
+    );
+
+    // The refusal is an answer, not a failure: the stall keeps serving.
+    peer.send(&control_hook(62))
+        .await
+        .expect("send a second request");
+
+    assert_eq!(
+        peer.reply().await.expect("a second reply"),
+        Reply::Hook {
+            id: 62,
+            outcome: Outcome::Allow,
+        }
+    );
+}
+
+#[tokio::test]
+async fn an_on_table_without_poll_is_refused_by_name_over_serve() {
+    let mut peer = peer_with(ON_NO_POLL_PLUGIN, CALL_MS).expect("a peer");
+    peer.send(&poll_frame(63, &json!({})))
+        .await
+        .expect("send the poll");
+
+    assert_eq!(
+        peer.reply().await.expect("a reply"),
+        Reply::Error {
+            id: 63,
+            error: "invalid_result".into(),
+            message: "on has no poll handler".into(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_poll_hook_with_a_missing_call_is_a_bad_frame_over_serve() {
+    let mut peer = peer_with(POLL_CURSOR_PLUGIN, CALL_MS).expect("a peer");
+    peer.send(&json!({ "type": "hook", "id": 3, "version": 1, "hook": "poll" }).to_string())
+        .await
+        .expect("send a poll with no call");
+
+    assert_eq!(
+        peer.json().await.expect("a malformed error line"),
         json!({
             "jsonrpc": "2.0",
             "id": Value::Null,

@@ -104,6 +104,32 @@ nulls survive), and `ctx.drop()` removes the call. A result with more than
 one verdict is refused. `ctx.deny` takes a string reason; a non-string reason
 is a named `invalid_result` error, never stringified.
 
+### Poll handler
+
+A plugin handles the `poll` hook from an `on` table. The handler takes only
+`ctx`, and the host's call input is on `ctx.input`:
+
+```luau
+return {
+    name = "github-issues",
+    on = {
+        poll = function(ctx)
+            return ctx.allow()
+        end,
+    },
+}
+```
+
+- `on` is a reserved plugin key, with `name`, `needs` and `tools`. A hook
+  with a reserved name is refused as `reserved hook name: <name>`.
+- `on` serves `poll` only. Its handler returns a verdict as any hook does.
+- When `on` is a table, only `on.poll` handles `poll`, and a top-level
+  `poll` is ignored. A poll refused with `on must be a table`,
+  `on has no poll handler` or `on.poll must be a function` never falls
+  through.
+- When `on` is absent, `poll` is looked up at the top level like any other
+  hook, and is allowed when undefined.
+
 The manifest contains the plugin's `name`, `needs`, and a `tools` array.
 Tool entries carry their name and other non-function fields.
 

@@ -394,7 +394,7 @@ async fn handle_frame(
             return drain_and_reply(writer, calls, pending, id).await;
         }
         Frame::Request(request) => {
-            let id = request_id(&request);
+            let id = request.id();
 
             if calls.len() >= MAX_IN_FLIGHT {
                 let result = write_reply(writer, busy(id)).await;
@@ -631,20 +631,6 @@ fn id(envelope: &Value) -> Value {
     envelope.get("id").cloned().unwrap_or(Value::Null)
 }
 
-/// The id a framed request needs repeated in its reply.
-const fn request_id(request: &Request) -> u64 {
-    match request {
-        Request::Hook { id, .. } | Request::Tool { id, .. } => *id,
-    }
-}
-
-/// The id a framed reply repeats.
-const fn reply_id(reply: &Reply) -> u64 {
-    match reply {
-        Reply::Hook { id, .. } | Reply::Tool { id, .. } | Reply::Error { id, .. } => *id,
-    }
-}
-
 /// Write one bounded line, mapping a failed write to a closed peer.
 async fn write_within(
     writer: &mut (impl AsyncWrite + Unpin),
@@ -699,7 +685,7 @@ async fn write_reply_until(
     reply: Reply,
     deadline: Instant,
 ) -> Result<(), ServeError> {
-    let id = reply_id(&reply);
+    let id = reply.id();
     let mut line = serde_json::to_vec(&reply).map_err(ServeError::Encode)?;
     line.push(b'\n');
 

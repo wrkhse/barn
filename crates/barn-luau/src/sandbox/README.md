@@ -8,14 +8,15 @@ the result under depth and entry limits.
 flowchart LR
     Request["hook / runnable request"] --> Sandbox["Sandbox"]
     Sandbox --> Deadline["deadline begins<br/>watchdog arms"]
-    Deadline --> Plugin["plugin table<br/>hook or tools.name.run"]
+    Deadline --> Plugin["plugin table<br/>hook, on.poll or tools.name.run"]
     Plugin --> Decode["result conversion<br/>decode_outcome / lua_to_json"]
     Decode --> Reply["reply: Outcome or JSON value"]
 ```
 
 - `mod.rs`: `Sandbox` and its public API (`new`, `hook`, `run`,
-  `manifest`), the runners `run_hook` and `run_runnable`, and the manifest
-  readers `read_manifest`, `read_needs` and `read_tools`. Declares the
+  `manifest`), the runners `run_hook` and `run_runnable`, the `on.poll`
+  dispatch (`on_poll`, which `run_hook` tries first for the poll hook),
+  the reserved plugin keys, and the manifest readers `read_manifest`, `read_needs` and `read_tools`. Declares the
   modules and re-exports the public types.
 - `errors.rs`: `MAX_DEPTH`, `MAX_ENTRIES`, `LimitCause`, `LoadCause`
   and `EngineError`, with their display, error and `mlua::Error` impls.

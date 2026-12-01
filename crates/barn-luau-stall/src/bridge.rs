@@ -17,6 +17,21 @@ const UNKNOWN_ENGINE_ERROR: &str = "unknown_engine_error";
 /// The verdict given to an engine outcome this bridge does not know yet.
 const UNKNOWN_ENGINE_OUTCOME: &str = "unknown engine outcome";
 
+/// The machine name a frame with a request type this bridge does not handle gets.
+const UNSUPPORTED_REQUEST_ERROR: &str = "unsupported_request";
+
+/// The message on a request type this bridge does not handle.
+const UNSUPPORTED_REQUEST_MESSAGE: &str = "this stall does not handle that request type";
+
+/// The hook a source's poll is delivered as.
+const POLL_HOOK: &str = "poll";
+
+/// The machine name a poll whose input is over [`MAX_POLL_INPUT_BYTES`] gets.
+const INPUT_LIMIT: &str = "input_limit";
+
+/// The most serialised bytes a poll's input may carry: 64 KiB.
+const MAX_POLL_INPUT_BYTES: usize = 64 * 1024;
+
 #[derive(Debug)]
 struct MonotonicClock {
     origin: Instant,
@@ -50,11 +65,11 @@ pub fn handle_request(sandbox: &Sandbox, request: Request) -> Reply {
                 return reply;
             }
 
-            let invocation = Invocation {
-                hook,
-                payload: call.input,
-                context: json!({ "tool": call.tool }),
-            };
+            if let Some(reply) = poll_input_refusal(id, &hook, &call.input) {
+                return reply;
+            }
+
+            let invocation = hook_invocation(hook, &call.tool, call.input);
 
             // `Sandbox` applies its own `call_deadline_ms` bound: main's
             // `Limits` cap production at 500 ms, while tests inject a longer
@@ -89,6 +104,29 @@ pub fn handle_request(sandbox: &Sandbox, request: Request) -> Reply {
                 Err(error) => error_reply(id, &error),
             }
         }
+        _ => Reply::Error {
+            id: request.id(),
+            error: UNSUPPORTED_REQUEST_ERROR.to_owned(),
+            message: UNSUPPORTED_REQUEST_MESSAGE.to_owned(),
+        },
+    }
+}
+
+/// The invocation a hook request runs: the call's input is the payload.
+///
+/// A poll also sees that input as `ctx.input`; every other hook's context
+/// carries the tool alone, so `ctx.input` stays unset for them.
+fn hook_invocation(hook: String, tool: &str, input: Value) -> Invocation {
+    let context = if hook == POLL_HOOK {
+        json!({ "tool": tool, "input": input.clone() })
+    } else {
+        json!({ "tool": tool })
+    };
+
+    Invocation {
+        hook,
+        payload: input,
+        context,
     }
 }
 
@@ -132,6 +170,25 @@ fn version_reply(id: u64, version: u32) -> Option<Reply> {
         id,
         error: VERSION_ERROR.to_owned(),
         message: format!("expected framed version {FRAMED_VERSION}, got {version}"),
+    })
+}
+
+/// The refusal for a poll whose serialised input is over the cap.
+///
+/// Only the poll hook is bounded; an input that cannot be serialised counts as
+/// over the limit.
+fn poll_input_refusal(id: u64, hook: &str, input: &Value) -> Option<Reply> {
+    if hook != POLL_HOOK {
+        return None;
+    }
+
+    let within_cap =
+        serde_json::to_vec(input).is_ok_and(|bytes| bytes.len() <= MAX_POLL_INPUT_BYTES);
+
+    (!within_cap).then(|| Reply::Error {
+        id,
+        error: INPUT_LIMIT.to_owned(),
+        message: format!("poll input exceeds {MAX_POLL_INPUT_BYTES} bytes"),
     })
 }
 
@@ -196,6 +253,22 @@ mod tests {
     const MISSING_CONTENT_PLUGIN: &str = "return { name = 'bridge-missing', tools = { run = { name = 'run', run = function(input, ctx) return { other = 'value' } end } } }";
     const NUMBER_PLUGIN: &str = "return { name = 'bridge-number', tools = { run = { name = 'run', run = function(input, ctx) return 42 end } } }";
     const NON_STRING_TEXT_PLUGIN: &str = "return { name = 'bridge-non-string-text', tools = { run = { name = 'run', run = function(input, ctx) return { content = { { kind = 'text', text = 42 } } } end } } }";
+
+    const POLL_PLUGIN: &str = "return { name = 'bridge-poll', on = { poll = function(ctx) return ctx.annotate({ repo = ctx.input.config.repo }) end }, tools = {} }";
+    const ALLOW_POLL_PLUGIN: &str = "return { name = 'bridge-poll-allow', on = { poll = function(ctx) return ctx.allow() end }, tools = {} }";
+    const ON_NO_POLL_PLUGIN: &str = "return { name = 'bridge-on-empty', on = {}, tools = {} }";
+    const ON_NUMBER_PLUGIN: &str = "return { name = 'bridge-on-number', on = 7, tools = {} }";
+    const POLL_NUMBER_PLUGIN: &str =
+        "return { name = 'bridge-poll-number', on = { poll = 7 }, tools = {} }";
+    const ON_AND_HOOK_PLUGIN: &str = "return { name = 'bridge-on-hooks', on = { poll = function(ctx) return ctx.allow() end }, PreToolUse = function(payload, ctx) return ctx.deny(ctx.tool .. ':' .. payload.command) end, tools = {} }";
+    const NIL_HOOK_PLUGIN: &str = "return { name = 'bridge-nil-hook', PreToolUse = function(payload, ctx) return nil end, tools = {} }";
+    const INPUT_PROBE_PLUGIN: &str = "return { name = 'bridge-input-probe', PreToolUse = function(payload, ctx) return ctx.deny(tostring(ctx.input == nil)) end, tools = {} }";
+
+    /// The serialised bytes of a poll input around its padding: `{"pad":""}`.
+    const POLL_INPUT_ENVELOPE: &str = "{\"pad\":\"\"}";
+
+    /// The smallest poll input length the cap refuses.
+    const OVER_CAP: usize = MAX_POLL_INPUT_BYTES + 1;
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -266,6 +339,59 @@ mod tests {
                 input: json!({}),
                 session_id: None,
             },
+        }
+    }
+
+    /// A hook request for the `sourcefed` tool carrying `input` as its call input.
+    fn hook_request(id: u64, hook: &str, input: Value) -> Request {
+        Request::Hook {
+            id,
+            version: FRAMED_VERSION,
+            hook: hook.to_owned(),
+            call: ToolCall {
+                tool: "sourcefed".to_owned(),
+                name: "github-issues".to_owned(),
+                input,
+                session_id: None,
+            },
+            _meta: None,
+        }
+    }
+
+    /// Load `plugin` in a fresh folder and answer `request` with it.
+    fn answer(plugin: &str, request: Request) -> Reply {
+        let scratch = Scratch::new();
+        let sandbox = fixture_sandbox(&scratch, plugin);
+
+        handle_request(&sandbox, request)
+    }
+
+    /// An input whose serialised JSON is exactly `len` bytes.
+    fn poll_input(len: usize) -> Value {
+        let pad = len
+            .checked_sub(POLL_INPUT_ENVELOPE.len())
+            .expect("the length fits the envelope");
+        let input = json!({ "pad": "x".repeat(pad) });
+        let bytes = serde_json::to_vec(&input).expect("the input serialises");
+
+        assert_eq!(bytes.len(), len);
+
+        input
+    }
+
+    fn invalid_result(id: u64, message: &str) -> Reply {
+        Reply::Error {
+            id,
+            error: "invalid_result".to_owned(),
+            message: message.to_owned(),
+        }
+    }
+
+    fn input_limit(id: u64) -> Reply {
+        Reply::Error {
+            id,
+            error: "input_limit".to_owned(),
+            message: "poll input exceeds 65536 bytes".to_owned(),
         }
     }
 
@@ -677,6 +803,151 @@ mod tests {
             handle_request(&sandbox, request),
             Reply::Error { error, .. } if error == "invalid_result"
         ));
+    }
+
+    #[test]
+    fn a_poll_request_runs_on_poll_and_sees_the_input_on_ctx() {
+        let input = json!({ "config": { "repo": "x/y" }, "cursor": null });
+        let expected = std::iter::once(("repo".to_owned(), json!("x/y"))).collect();
+
+        assert_eq!(
+            answer(POLL_PLUGIN, hook_request(30, "poll", input)),
+            Reply::Hook {
+                id: 30,
+                outcome: Outcome::Annotate { fields: expected },
+            }
+        );
+    }
+
+    #[test]
+    fn an_on_table_without_poll_is_refused_by_name() {
+        assert_eq!(
+            answer(ON_NO_POLL_PLUGIN, hook_request(31, "poll", json!({}))),
+            invalid_result(31, "on has no poll handler")
+        );
+    }
+
+    #[test]
+    fn an_on_that_is_not_a_table_is_refused_by_name() {
+        assert_eq!(
+            answer(ON_NUMBER_PLUGIN, hook_request(32, "poll", json!({}))),
+            invalid_result(32, "on must be a table")
+        );
+    }
+
+    #[test]
+    fn an_on_poll_that_is_not_a_function_is_refused_by_name() {
+        assert_eq!(
+            answer(POLL_NUMBER_PLUGIN, hook_request(33, "poll", json!({}))),
+            invalid_result(33, "on.poll must be a function")
+        );
+    }
+
+    #[test]
+    fn a_top_level_hook_still_runs_beside_an_on_table() {
+        let request = hook_request(34, "PreToolUse", json!({ "command": "echo hi" }));
+
+        assert_eq!(
+            answer(ON_AND_HOOK_PLUGIN, request),
+            Reply::Hook {
+                id: 34,
+                outcome: Outcome::Deny {
+                    reason: "sourcefed:echo hi".to_owned(),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn a_hook_named_on_is_refused_as_reserved() {
+        assert_eq!(
+            answer(POLL_PLUGIN, hook_request(35, "on", json!({}))),
+            invalid_result(35, "reserved hook name: on")
+        );
+    }
+
+    #[test]
+    fn a_poll_input_exactly_at_the_cap_is_run() {
+        let request = hook_request(36, "poll", poll_input(MAX_POLL_INPUT_BYTES));
+
+        assert_eq!(
+            answer(ALLOW_POLL_PLUGIN, request),
+            Reply::Hook {
+                id: 36,
+                outcome: Outcome::Allow,
+            }
+        );
+    }
+
+    #[test]
+    fn a_poll_input_one_byte_over_the_cap_is_refused() {
+        let request = hook_request(37, "poll", poll_input(OVER_CAP));
+
+        assert_eq!(answer(ALLOW_POLL_PLUGIN, request), input_limit(37));
+    }
+
+    #[test]
+    fn the_input_cap_does_not_apply_to_other_hooks() {
+        let request = hook_request(38, "PreToolUse", poll_input(OVER_CAP));
+
+        assert_eq!(
+            answer(NIL_HOOK_PLUGIN, request),
+            Reply::Hook {
+                id: 38,
+                outcome: Outcome::Allow,
+            }
+        );
+    }
+
+    #[test]
+    fn the_version_is_checked_before_the_poll_input_cap() {
+        let request = Request::Hook {
+            id: 39,
+            version: FRAMED_VERSION.wrapping_add(1),
+            hook: "poll".to_owned(),
+            call: ToolCall {
+                tool: "sourcefed".to_owned(),
+                name: "github-issues".to_owned(),
+                input: poll_input(OVER_CAP),
+                session_id: None,
+            },
+            _meta: None,
+        };
+
+        assert_eq!(
+            answer(ALLOW_POLL_PLUGIN, request),
+            Reply::Error {
+                id: 39,
+                error: "version_mismatch".to_owned(),
+                message: "expected framed version 1, got 2".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_non_poll_handler_does_not_see_the_input_on_ctx() {
+        let request = hook_request(40, "PreToolUse", json!({ "command": "echo hi" }));
+
+        assert_eq!(
+            answer(INPUT_PROBE_PLUGIN, request),
+            Reply::Hook {
+                id: 40,
+                outcome: Outcome::Deny {
+                    reason: "true".to_owned(),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn a_poll_with_no_on_table_and_no_top_level_poll_is_allowed() {
+        assert_eq!(
+            answer(PLUGIN, hook_request(41, "poll", json!({}))),
+            Reply::Hook {
+                id: 41,
+                outcome: Outcome::Allow,
+            }
+        );
     }
 
     #[test]
