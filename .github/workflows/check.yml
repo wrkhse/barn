@@ -59,6 +59,9 @@ jobs:
       - name: Test named macOS infrastructure skip
         shell: bash
         run: bash .github/scripts/test-macos-infra-skip.sh
+      - name: Test the nightly slow list extractor
+        shell: bash
+        run: bash .github/scripts/test-slow-list.sh
 
   clippy:
     needs: [fmt]

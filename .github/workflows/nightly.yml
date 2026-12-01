@@ -199,16 +199,30 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          rc=0
           cargo nextest run --profile slow-list --no-fail-fast \
-            --workspace --locked --features barn/test-fixtures 2>&1 | tee nextest.log
+            --workspace --locked --features barn/test-fixtures 2>&1 | tee nextest.log || rc=$?
           bash .github/scripts/slow-list.sh nextest.log > slow-list.txt
+          summary=$(grep -E '^[[:space:]]*Summary' nextest.log | tail -n 1 || true)
+          if [ -z "$summary" ]; then
+            echo "::error::the nextest summary is missing; the slow list cannot be checked"
+            exit 1
+          fi
+          slow=$(printf '%s\n' "$summary" | sed -n 's/.*(\([0-9][0-9]*\) slow).*/\1/p')
+          slow=${slow:-0}
+          if [ "$slow" -ne 0 ] && [ ! -s slow-list.txt ]; then
+            echo "::error::nextest reported $slow slow tests but the extractor produced no lines"
+            exit 1
+          fi
           {
             echo "### Slow tests (nextest profile slow-list, slow-timeout 10s)"
             echo "SLOW lines: $(wc -l < slow-list.txt | tr -d ' ')"
             cat slow-list.txt
-            grep -E '^[[:space:]]*Summary' nextest.log || true
+            printf '%s\n' "$summary"
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          exit "$rc"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: slow-list
           path: slow-list.txt
