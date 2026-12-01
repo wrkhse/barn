@@ -4,7 +4,6 @@ members = [
   "crates/barn",
   "crates/barn-exec",
   "crates/barn-luau",
-  "crates/barn-luau-stall",
   "crates/barn-stall",
   "crates/barn-test-support",
 ]

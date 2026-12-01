@@ -32,7 +32,7 @@ const STALL_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(20);
 
-/// A scratch state root, a plugin folder with a loadable entry, and the barn
+/// A scratch state root, a plugin folder, and the barn
 /// child launched from them. stderr is drained on a thread so a named startup
 /// failure is reported instead of hidden in an unread pipe. The child and any
 /// stall it leaves behind are cleaned up on drop.
@@ -68,10 +68,6 @@ impl Launch {
         let state = dir.join("state");
         fs::create_dir_all(&plugin)?;
         fs::create_dir_all(&state)?;
-        fs::write(
-            plugin.join("plugin.luau"),
-            "return { name = 'launch', tools = {} }\n",
-        )?;
 
         Ok(Self {
             dir,
@@ -90,12 +86,13 @@ impl Launch {
         )
     }
 
-    /// Copy barn and both helpers into this test's private `bin` dir and
-    /// return the copied barn's path. barn finds its helpers beside the binary
-    /// it runs, so the copy must carry all three; the cargo-built binary's
-    /// folder stays untouched for other tests. `stall` overrides the runtime
-    /// installed as barn-luau-stall, else the built helper is used.
-    fn prepare_bin(&self, stall: Option<PathBuf>) -> PathBuf {
+    /// Copy barn, barn-exec and the project stall into this test's private
+    /// `bin` dir and return the copied barn's and stall's paths. barn finds
+    /// barn-exec beside the binary it runs, and the stall sits outside the
+    /// plugin folder; the cargo-built binary's folder stays untouched for other
+    /// tests. `stall` overrides the program installed as project-stall, else
+    /// the built stall fixture is used.
+    fn prepare_bin(&self, stall: Option<PathBuf>) -> (PathBuf, PathBuf) {
         let binary = PathBuf::from(env!("CARGO_BIN_EXE_barn"));
         let bin = self.dir.join("bin");
         must_res(fs::create_dir_all(&bin), "the scratch bin dir");
@@ -107,7 +104,7 @@ impl Launch {
         for (from, name) in [
             (binary, "barn"),
             (exec, "barn-exec"),
-            (stall, "barn-luau-stall"),
+            (stall, "project-stall"),
         ] {
             assert!(
                 fs::copy(&from, bin.join(name)).is_ok(),
@@ -115,18 +112,20 @@ impl Launch {
             );
         }
 
-        bin.join("barn")
+        (bin.join("barn"), bin.join("project-stall"))
     }
 
     /// Spawn this test's copied barn and return a receiver for one stdout
     /// line. The copy and its helpers live together in the private bin dir.
     fn spawn(&mut self) -> Receiver<io::Result<String>> {
-        let barn = self.prepare_bin(None);
+        let (barn, stall) = self.prepare_bin(None);
 
         let mut child = must_res(
             Command::new(&barn)
                 .args(["stall", "start", "--plugin"])
                 .arg(&self.plugin)
+                .arg("--program")
+                .arg(&stall)
                 .args(["--daemon-pid", &std::process::id().to_string()])
                 .env("BARN_STATE_DIR", &self.state)
                 .env("RUST_BACKTRACE", "1")
@@ -171,20 +170,21 @@ impl Launch {
     }
 
     /// Spawn the copied barn for the SIGTERM test. The drain fixture replaces
-    /// the built stall runtime in the shared bin setup, so barn finds both
-    /// helpers beside the binary it actually runs. Returns the one endpoint
-    /// line.
+    /// the built stall fixture in the shared bin setup, so barn runs it as the
+    /// project's stall program. Returns the one endpoint line.
     fn spawn_with_drain_fixture(&mut self) -> Receiver<io::Result<String>> {
         // cargo builds the fixture as a test-only bin target, so its path is
         // resolved at compile time rather than built by a nested cargo here.
         let fixture = PathBuf::from(env!("CARGO_BIN_EXE_stall_drain_fixture"));
 
-        let barn = self.prepare_bin(Some(fixture));
+        let (barn, stall) = self.prepare_bin(Some(fixture));
 
         let mut child = must_res(
             Command::new(&barn)
                 .args(["stall", "start", "--plugin"])
                 .arg(&self.plugin)
+                .arg("--program")
+                .arg(&stall)
                 .args(["--daemon-pid", &std::process::id().to_string()])
                 .env("BARN_STATE_DIR", &self.state)
                 .stdout(Stdio::piped())
@@ -289,7 +289,7 @@ impl Launch {
     }
 
     /// Live stalls for this scratch plugin, read from the argv barn-exec
-    /// passed to the runtime. The run dir holds no pid file and barn keeps its
+    /// passed to the project stall. The run dir holds no pid file and barn keeps its
     /// supervisor state private, so this unique folder is the observable
     /// handle. Zombies have already exited and are not live processes.
     fn stall_pids(&self) -> Vec<u32> {
@@ -314,7 +314,7 @@ impl Launch {
                 if state.starts_with('Z') {
                     return None;
                 }
-                if command.contains("barn-luau-stall") && command.contains(plugin) {
+                if command.contains("project-stall") && command.contains(plugin) {
                     Some(pid)
                 } else {
                     None
