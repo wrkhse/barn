@@ -121,7 +121,9 @@ return {
 ```
 
 - `on` is a reserved plugin key, with `name`, `needs` and `tools`. A hook
-  with a reserved name is refused as `reserved hook name: <name>`.
+  with a reserved name whose value is a table is refused as
+  `reserved hook name: <name>`. A reserved name with no value is allowed, as
+  any undefined hook is.
 - `on` serves `poll` only. Its handler returns a verdict as any hook does.
 - When `on` is a table, only `on.poll` handles `poll`, and a top-level
   `poll` is ignored. A poll refused with `on must be a table`,

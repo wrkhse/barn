@@ -118,7 +118,7 @@ pub fn handle_request(sandbox: &Sandbox, request: Request) -> Reply {
 /// carries the tool alone, so `ctx.input` stays unset for them.
 fn hook_invocation(hook: String, tool: &str, input: Value) -> Invocation {
     let context = if hook == POLL_HOOK {
-        json!({ "tool": tool, "input": input.clone() })
+        json!({ "tool": tool, "input": input })
     } else {
         json!({ "tool": tool })
     };

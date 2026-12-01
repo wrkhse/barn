@@ -198,8 +198,9 @@ impl Sandbox {
         manifest
     }
 
-    /// Run the hook: refuse a reserved name, then the `on.poll` handler for
-    /// poll when `on` exists, otherwise the plugin's top-level entry.
+    /// Run the hook: the `on.poll` handler for poll when `on` exists,
+    /// otherwise the plugin's top-level entry. A table-valued hook with a
+    /// reserved name is refused.
     fn run_hook(
         &self,
         invocation: &Invocation,
@@ -207,11 +208,6 @@ impl Sandbox {
         call_start: u128,
     ) -> Result<Outcome, EngineError> {
         let name = invocation.hook.as_str();
-        if RESERVED.contains(&name) {
-            return Err(EngineError::InvalidResult(format!(
-                "reserved hook name: {name}"
-            )));
-        }
 
         if name == POLL
             && let Some(handler) = self.on_poll()?
@@ -233,6 +229,12 @@ impl Sandbox {
                 decode_outcome(result)
             }
             LuaValue::Table(value) => {
+                if RESERVED.contains(&name) {
+                    return Err(EngineError::InvalidResult(format!(
+                        "reserved hook name: {name}"
+                    )));
+                }
+
                 let table = self::hook_table_decode::decode_hook_table(
                     LuaValue::Table(value),
                     call_cap_ms,
@@ -498,10 +500,10 @@ mod hook_tests {
         }
     }
 
-    fn deny(reason: &str) -> Result<Outcome, EngineError> {
-        Ok(Outcome::Deny {
+    fn deny(reason: &str) -> Outcome {
+        Outcome::Deny {
             reason: reason.into(),
-        })
+        }
     }
 
     fn invalid(message: &str) -> Result<Outcome, EngineError> {
@@ -638,11 +640,11 @@ mod hook_tests {
     #[test]
     fn the_on_poll_handler_runs_and_sees_the_call_input() {
         let plugin = plugin_with(
-            r#"on = {
+            r"on = {
                 poll = function(ctx)
                     return ctx.annotate({ repo = ctx.input.config.repo })
                 end,
-            },"#,
+            },",
         );
         let (_scratch, _fake, sandbox) = fixture_with(&plugin);
         let mut fields = Map::new();
@@ -669,7 +671,7 @@ mod hook_tests {
 
         assert_eq!(
             sandbox.hook(&invocation, DEADLINE_MS),
-            deny("string:sourcefed")
+            Ok(deny("string:sourcefed"))
         );
     }
 
@@ -716,7 +718,7 @@ mod hook_tests {
         );
         let (_scratch, _fake, sandbox) = fixture_with(&plugin);
 
-        assert_eq!(sandbox.hook(&poll_call(), DEADLINE_MS), deny("from on"));
+        assert_eq!(sandbox.hook(&poll_call(), DEADLINE_MS), Ok(deny("from on")));
     }
 
     #[test]
@@ -735,7 +737,7 @@ mod hook_tests {
 
         assert_eq!(
             sandbox.hook(&poll_call(), DEADLINE_MS),
-            deny("top-level poll")
+            Ok(deny("top-level poll"))
         );
     }
 
@@ -751,20 +753,16 @@ mod hook_tests {
 
         assert_eq!(
             sandbox.hook(&call("PreToolUse"), DEADLINE_MS),
-            deny("from hook")
+            Ok(deny("from hook"))
         );
     }
 
     #[test]
-    fn the_manifest_keys_and_on_cannot_be_hooks() {
-        let plugin = plugin_with(
-            r#"on = {
-                poll = function(ctx) return ctx.deny("from on") end,
-            },"#,
-        );
+    fn a_reserved_name_table_is_refused_as_a_hook() {
+        let plugin = plugin_with(r"on = { poll = function(ctx) return ctx.allow() end },");
         let (_scratch, _fake, sandbox) = fixture_with(&plugin);
 
-        for name in ["name", "needs", "on"] {
+        for name in ["needs", "on", "tools"] {
             assert_eq!(
                 sandbox.hook(&call(name), DEADLINE_MS),
                 invalid(&format!("reserved hook name: {name}"))
@@ -773,14 +771,34 @@ mod hook_tests {
     }
 
     #[test]
+    fn a_scalar_reserved_name_keeps_its_old_error() {
+        let plugin = plugin_with("");
+        let (_scratch, _fake, sandbox) = fixture_with(&plugin);
+
+        assert_eq!(
+            sandbox.hook(&call("name"), DEADLINE_MS),
+            invalid("hook must be a function or table")
+        );
+    }
+
+    #[test]
+    fn an_absent_reserved_name_hook_is_allowed() {
+        let (_scratch, _fake, sandbox) = fixture_with("return { name = \"p\", tools = {} }");
+
+        for name in ["needs", "on"] {
+            assert_eq!(sandbox.hook(&call(name), DEADLINE_MS), Ok(Outcome::Allow));
+        }
+    }
+
+    #[test]
     fn a_hook_called_with_no_host_input_has_no_ctx_input() {
         let plugin = plugin_with(
-            r#"probe = function(payload, ctx)
+            r"probe = function(payload, ctx)
                 return ctx.deny(tostring(ctx.input == nil))
-            end,"#,
+            end,",
         );
         let (_scratch, _fake, sandbox) = fixture_with(&plugin);
 
-        assert_eq!(sandbox.hook(&call("probe"), DEADLINE_MS), deny("true"));
+        assert_eq!(sandbox.hook(&call("probe"), DEADLINE_MS), Ok(deny("true")));
     }
 }
