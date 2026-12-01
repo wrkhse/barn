@@ -4,7 +4,6 @@ use crate::require::RequireCause;
 
 pub(super) const MAX_DEPTH: usize = 16;
 pub(super) const MAX_ENTRIES: usize = 1024;
-pub const MAX_HANDLERS: usize = 64;
 
 /// Mirrors the stall protocol's `MAX_LINE_BYTES` (8 MiB): a reply larger than
 /// a frame can never be sent, so conversion stops before it grows that large.
@@ -17,7 +16,6 @@ pub enum LimitCause {
     Deadline,
     Memory,
     TooManyEntries { limit: usize },
-    TooManyHandlers { limit: usize },
     TooLarge { limit: usize },
     TooDeep { limit: usize },
 }
@@ -29,9 +27,6 @@ impl fmt::Display for LimitCause {
             Self::Memory => f.write_str("memory limit exceeded"),
             Self::TooManyEntries { limit } => {
                 write!(f, "too many table entries: {limit}")
-            }
-            Self::TooManyHandlers { limit } => {
-                write!(f, "too many hook handlers: {limit}")
             }
             Self::TooLarge { limit } => write!(f, "output exceeds {limit} bytes"),
             Self::TooDeep { limit } => write!(f, "nesting deeper than {limit}"),
@@ -126,12 +121,6 @@ mod tests {
                 format!("too many table entries: {MAX_ENTRIES}"),
             ),
             (
-                LimitCause::TooManyHandlers {
-                    limit: MAX_HANDLERS,
-                },
-                format!("too many hook handlers: {MAX_HANDLERS}"),
-            ),
-            (
                 LimitCause::TooDeep { limit: MAX_DEPTH },
                 format!("nesting deeper than {MAX_DEPTH}"),
             ),
@@ -144,17 +133,6 @@ mod tests {
         ] {
             assert_eq!(cause.to_string(), expected);
         }
-    }
-
-    #[test]
-    fn a_limit_cause_display_is_not_empty() {
-        let rendered = format!(
-            "{}",
-            LimitCause::TooManyHandlers {
-                limit: MAX_HANDLERS
-            }
-        );
-        assert_eq!(rendered, format!("too many hook handlers: {MAX_HANDLERS}"));
     }
 
     #[test]

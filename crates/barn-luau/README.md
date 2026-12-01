@@ -1,8 +1,8 @@
 # barn-luau
 
 Embed a stall's Luau plugin in a Rust host. Each `Sandbox` loads
-`plugin.luau` into its own VM and exposes the plugin's hooks, named runnables,
-and manifest.
+`plugin.luau` into its own VM and exposes the plugin's hooks and named
+runnables.
 
 ## Run a hook and a runnable
 
@@ -56,7 +56,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         plugin.0.join("plugin.luau"),
         r#"
         return {
-            name = "storage",
             beforeWrite = function(payload, ctx)
                 if ctx.readOnly then
                     return ctx.deny("read-only host")
@@ -104,8 +103,14 @@ nulls survive), and `ctx.drop()` removes the call. A result with more than
 one verdict is refused. `ctx.deny` takes a string reason; a non-string reason
 is a named `invalid_result` error, never stringified.
 
-The manifest contains the plugin's `name`, `needs`, and a `tools` array.
-Tool entries carry their name and other non-function fields.
+A plugin is the table `plugin.luau` returns. A hook is a top-level function
+named for the event, such as `beforeWrite`; `Sandbox::hook` calls it with
+`(payload, ctx)`, and an absent hook allows. A hook value that is not a
+function is refused as `InvalidResult` with "hook must be a function".
+Runnables live in the `tools` table keyed by name: `Sandbox::run` takes the
+name, an input and a deadline in milliseconds, calls
+`tools[name].run(input, ctx)`, and converts the result to JSON. A missing
+`tools` table, entry or `run` function is `UnknownTool`.
 
 ## Confinement and limits
 
@@ -114,9 +119,9 @@ Tool entries carry their name and other non-function fields.
   escaping symlinks, and cycles. It also refuses any regular file with more
   than one link, with a named reason: std cannot enumerate every link, so even
   a hard link whose other paths are inside the folder is refused.
-- The host sets a Luau allocator ceiling of at least 16 MiB and a time budget
-  for startup, manifest reads, and each invocation. A hook or runnable request
-  can shorten that budget. The VM interrupt stops runaway Luau code;
+- The host sets a Luau allocator ceiling of at least 16 MiB and a call deadline
+  in milliseconds that covers startup and each call. A hook or runnable call
+  can shorten that deadline. The VM interrupt stops runaway Luau code;
   exhaustion returns a named `LimitCause`.
 - By default, the per-call context contains verdict helpers but no host
   capabilities. Register callbacks with `Capabilities::insert` to expose

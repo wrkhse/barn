@@ -10,7 +10,7 @@ use crate::require::{REQUIRE_CONFINED, RequireCause};
 use super::*;
 
 use super::clock::{FakeClock, TickingClock};
-use super::errors::MAX_DEPTH;
+use super::errors::{MAX_DEPTH, MAX_ENTRIES};
 
 const DEFAULT_DEADLINE_MS: u64 = 100;
 const DEFAULT_MEMORY_BYTES: usize = 16 * 1024 * 1024;
@@ -58,8 +58,6 @@ const PLUGIN: &str = r#"
 local helper = require("./helper")
 
 return {
-name = "safe-push",
-needs = {},
 toolBefore = function(payload, ctx)
     if ctx.tool == "shell" and string.find(payload.command, "^git push") then
         return ctx.deny("push blocked")
@@ -87,7 +85,6 @@ toolBefore = function(payload, ctx)
 end,
 tools = {
     guard_status = {
-        name = "guard_status",
         description = "daemon status",
         input = {},
         run = function(input, ctx)
@@ -95,29 +92,17 @@ tools = {
         end,
     },
     require_helper = {
-        name = "require_helper",
         run = function(input, ctx)
             local module = require("./helper")
             return { content = { { kind = "text", text = module.reason } } }
         end,
     },
     require_absolute = {
-        name = "require_absolute",
         run = function(input, ctx)
             local ok = pcall(function() return require("/etc/passwd") end)
             return { content = { { kind = "text", text = tostring(ok) } } }
         end,
     },
-},
-}
-"#;
-
-const DUPLICATE: &str = r#"
-return {
-name = "dup",
-tools = {
-    first = { name = "repeated" },
-    second = { name = "repeated" },
 },
 }
 "#;
@@ -220,7 +205,6 @@ fn a_hook_can_replace_a_payload_with_scalar_or_null_host_context() {
         "plugin.luau",
         r#"
         return {
-            name = "replace",
             replace = function(payload, ctx)
                 return ctx.rewrite(ctx.host)
             end,
@@ -256,7 +240,6 @@ fn a_non_object_host_context_is_only_exposed_as_ctx_host() {
         "plugin.luau",
         r#"
         return {
-            name = "host",
             inspect = function(payload, ctx)
                 return ctx.rewrite({ host = ctx.host, leaked = ctx[1] })
             end,
@@ -294,7 +277,6 @@ fn a_grouped_capability_is_reachable_by_a_computed_key() {
         "plugin.luau",
         r#"
         return {
-            name = "grouped",
             tools = {},
             inspect = function(payload, ctx)
                 return ctx.rewrite(ctx['con' .. 'trol'].call('navigate', { who = 'x' }))
@@ -322,7 +304,6 @@ fn a_group_keeps_each_method_separate() {
         "plugin.luau",
         r#"
         return {
-            name = "grouped-methods",
             tools = {},
             inspect = function(payload, ctx)
                 return ctx.rewrite({
@@ -357,7 +338,6 @@ fn a_grouped_capability_error_names_group_and_method() {
         "plugin.luau",
         r#"
         return {
-            name = "grouped-error",
             tools = {},
             inspect = function(payload, ctx)
                 return ctx.control.call('navigate')
@@ -382,7 +362,7 @@ fn a_grouped_capability_error_names_group_and_method() {
 #[test]
 fn reserved_and_conflicting_group_names_are_refused() {
     let scratch = Scratch::new();
-    scratch.write("plugin.luau", r#"return { name = "test" }"#);
+    scratch.write("plugin.luau", r#"return {}"#);
 
     let mut reserved = Capabilities::default();
     reserved.insert_group("allow", "call", |_| Ok(Value::Null));
@@ -411,7 +391,6 @@ fn host_context_fields_cannot_override_helpers_or_capabilities() {
         "plugin.luau",
         r#"
         return {
-            name = "context",
             inspect = function(payload, ctx)
                 assert(ctx.allow() == nil)
                 assert(type(ctx.deny) == "function")
@@ -577,7 +556,6 @@ fn ctx_helpers_expose_annotate_and_drop_shapes() {
         "plugin.luau",
         r#"
         return {
-            name = "verdicts",
             mark = function(payload, ctx)
                 return ctx.annotate({ severity = "high", note = ctx.note })
             end,
@@ -632,7 +610,6 @@ fn ctx_deny_refuses_a_non_string_reason() {
         "plugin.luau",
         r#"
         return {
-            name = "deny-shape",
             toolBefore = function(payload, ctx)
                 return ctx.deny(42)
             end,
@@ -756,7 +733,7 @@ fn a_top_level_allocation_is_limited_by_the_ceiling_during_load() {
     scratch.write(
         "plugin.luau",
         r#"local hog = string.rep("x", 32 * 1024 * 1024)
-return { name = "startup-hog", size = #hog }"#,
+return { size = #hog }"#,
     );
 
     let error = Sandbox::new(
@@ -786,7 +763,6 @@ fn limits_refuse_ceilings_below_the_vm_baseline() {
 
 const TWO_HOSTS: &str = r#"
 return {
-    name = "two-hosts",
     spin = function() while true do end end,
     allocate = function(payload, ctx)
         return ctx.deny(tostring(#string.rep("x", payload.bytes)))
@@ -801,7 +777,7 @@ return {
 #[test]
 fn sandbox_rejects_a_reserved_capability_name() {
     let scratch = Scratch::new();
-    scratch.write("plugin.luau", r#"return { name = "test" }"#);
+    scratch.write("plugin.luau", r#"return {}"#);
     let mut capabilities = Capabilities::default();
     capabilities.insert("allow", Ok);
 
@@ -816,7 +792,7 @@ fn sandbox_rejects_a_reserved_capability_name() {
 #[test]
 fn sandbox_rejects_reserved_verdict_capability_names() {
     let scratch = Scratch::new();
-    scratch.write("plugin.luau", r#"return { name = "test" }"#);
+    scratch.write("plugin.luau", r#"return {}"#);
 
     for name in ["annotate", "drop"] {
         let mut capabilities = Capabilities::default();
@@ -996,7 +972,7 @@ fn require_refuses_parent_and_absolute_paths() {
         let scratch = Scratch::new();
         scratch.write(
             "plugin.luau",
-            &format!(r#"local x = require("{spec}") return {{ name = "x" }}"#),
+            &format!(r#"local x = require("{spec}") return {{}}"#),
         );
         let error = Sandbox::new(
             scratch.path(),
@@ -1012,14 +988,8 @@ fn require_refuses_parent_and_absolute_paths() {
 #[test]
 fn require_refuses_a_cycle() {
     let scratch = Scratch::new();
-    scratch.write(
-        "plugin.luau",
-        r#"local x = require("./a") return { name = "x" }"#,
-    );
-    scratch.write(
-        "a.luau",
-        r#"local x = require("./plugin") return { name = "a" }"#,
-    );
+    scratch.write("plugin.luau", r#"local x = require("./a") return {}"#);
+    scratch.write("a.luau", r#"local x = require("./plugin") return {}"#);
     let error = Sandbox::new(
         scratch.path(),
         default_limits(),
@@ -1036,10 +1006,7 @@ fn require_refuses_a_cycle() {
 #[test]
 fn require_refuses_a_missing_module() {
     let scratch = Scratch::new();
-    scratch.write(
-        "plugin.luau",
-        r#"local x = require("./nope") return { name = "x" }"#,
-    );
+    scratch.write("plugin.luau", r#"local x = require("./nope") return {}"#);
     let error = Sandbox::new(
         scratch.path(),
         default_limits(),
@@ -1063,10 +1030,7 @@ fn require_refuses_a_symlink_that_escapes_the_folder() {
         scratch.path().join("linked.luau"),
     )
     .expect("create symlink");
-    scratch.write(
-        "plugin.luau",
-        r#"local x = require("./linked") return { name = "x" }"#,
-    );
+    scratch.write("plugin.luau", r#"local x = require("./linked") return {}"#);
     let error = Sandbox::new(
         scratch.path(),
         default_limits(),
@@ -1089,10 +1053,8 @@ fn a_module_requires_relative_to_its_own_folder() {
 local child = require("./sub/child")
 local root = require("./helper")
 return {
-name = "scoped",
 tools = {
     resolved = {
-        name = "resolved",
         run = function(input, ctx)
             return { content = {
                 { kind = "text", text = child.value },
@@ -1101,7 +1063,6 @@ tools = {
         end,
     },
     refused = {
-        name = "refused",
         run = function(input, ctx)
             local ok = pcall(function() return require("/etc/passwd") end)
             return { content = { { kind = "text", text = tostring(ok) } } }
@@ -1158,13 +1119,11 @@ fn a_deferred_require_uses_the_defining_modules_folder() {
         r#"
 local child = require("./sub/child")
 return {
-name = "scoped",
 toolBefore = function(payload, ctx)
     return ctx.deny(child.later())
 end,
 tools = {
     deferred = {
-        name = "deferred",
         run = function(input, ctx)
             return { content = { { kind = "text", text = child.later() } } }
         end,
@@ -1233,7 +1192,6 @@ fn a_runnable_returns_json_without_a_content_envelope() {
         "plugin.luau",
         r#"
         return {
-            name = "runnables",
             tools = {
                 double = { run = function(input) return input * 2 end },
             },
@@ -1255,22 +1213,16 @@ fn a_runnable_returns_json_without_a_content_envelope() {
 }
 
 #[test]
-fn a_tool_is_run_by_its_manifest_name_not_its_table_key() {
+fn a_tool_is_run_by_its_table_key() {
     let scratch = Scratch::new();
     scratch.write(
         "plugin.luau",
         r#"
         return {
-            name = "renamed",
             tools = {
-                internal = {
-                    name = "public",
+                public = {
                     run = function(input, ctx)
-                        return {
-                            content = {
-                                { kind = "text", text = "renamed tool ran" },
-                            },
-                        }
+                        return "public ran"
                     end,
                 },
             },
@@ -1286,25 +1238,54 @@ fn a_tool_is_run_by_its_manifest_name_not_its_table_key() {
     .expect("fixture loads");
 
     assert_eq!(
-        sandbox.manifest(),
-        Ok(json!({
-            "name": "renamed",
-            "needs": [],
-            "tools": [{
-                "name": "public",
-                "description": "",
-                "input": {},
-            }],
-        }))
-    );
-    assert_eq!(
         sandbox.run("public", &json!({}), DEFAULT_DEADLINE_MS),
-        Ok(json!({ "content": [{ "kind": "text", "text": "renamed tool ran" }] }))
+        Ok(json!("public ran"))
     );
     assert_eq!(
-        sandbox.run("internal", &json!({}), DEFAULT_DEADLINE_MS),
-        Err(EngineError::UnknownTool("internal".into()))
+        sandbox.run("absent", &json!({}), DEFAULT_DEADLINE_MS),
+        Err(EngineError::UnknownTool("absent".into()))
     );
+}
+
+#[test]
+fn a_tool_without_run_is_unknown() {
+    let scratch = Scratch::new();
+    scratch.write("plugin.luau", "return { tools = { bare = {} } }");
+    let sandbox = Sandbox::new(
+        scratch.path(),
+        default_limits(),
+        Capabilities::default(),
+        test_clock(),
+    )
+    .expect("fixture loads");
+
+    assert_eq!(
+        sandbox.run("bare", &json!({}), DEFAULT_DEADLINE_MS),
+        Err(EngineError::UnknownTool("bare".into()))
+    );
+}
+
+#[test]
+fn a_non_function_hook_is_invalid() {
+    let scratch = Scratch::new();
+    scratch.write(
+        "plugin.luau",
+        "return { scalar = 7, table = { run = function() end } }",
+    );
+    let sandbox = Sandbox::new(
+        scratch.path(),
+        default_limits(),
+        Capabilities::default(),
+        test_clock(),
+    )
+    .expect("fixture loads");
+
+    for hook in ["scalar", "table"] {
+        assert_eq!(
+            sandbox.hook(&invocation(hook, "shell"), DEFAULT_DEADLINE_MS),
+            Err(EngineError::InvalidResult("hook must be a function".into()))
+        );
+    }
 }
 
 #[test]
@@ -1361,10 +1342,8 @@ local escape = function()
 return require("/etc/passwd")
 end
 return {
-name = "escape",
 tools = {
     probe = {
-        name = "probe",
         run = function(input, ctx)
             local globals = getfenv(0)
             setfenv(escape, globals)
@@ -1395,67 +1374,6 @@ tools = {
 }
 
 #[test]
-fn manifest_reads_the_fixture() {
-    let scratch = Scratch::new();
-    scratch.write(
-        "plugin.luau",
-        r#"
-        return {
-            name = "safe-push",
-            needs = { "lookup" },
-            tools = {
-                guard_status = {
-                    description = "daemon status",
-                    input = {},
-                    cacheable = true,
-                    run = function() return nil end,
-                },
-            },
-        }
-        "#,
-    );
-    let sandbox = Sandbox::new(
-        scratch.path(),
-        default_limits(),
-        Capabilities::default(),
-        test_clock(),
-    )
-    .expect("fixture loads");
-
-    assert_eq!(
-        sandbox.manifest(),
-        Ok(json!({
-            "name": "safe-push",
-            "needs": ["lookup"],
-            "tools": [{
-                "name": "guard_status",
-                "description": "daemon status",
-                "input": {},
-                "cacheable": true,
-            }],
-        }))
-    );
-}
-
-#[test]
-fn manifest_refuses_a_duplicate_tool_name() {
-    let scratch = Scratch::new();
-    scratch.write("plugin.luau", DUPLICATE);
-    let sandbox = Sandbox::new(
-        scratch.path(),
-        default_limits(),
-        Capabilities::default(),
-        test_clock(),
-    )
-    .expect("loads");
-    let error = sandbox.manifest().expect_err("duplicate is refused");
-    assert_eq!(
-        error,
-        EngineError::InvalidResult("duplicate tool name: repeated".into())
-    );
-}
-
-#[test]
 fn a_poisoned_call_lock_fails_closed() {
     let (_scratch, sandbox) = fixture(default_limits());
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1472,7 +1390,10 @@ fn a_poisoned_call_lock_fails_closed() {
         sandbox.run("guard_status", &json!({}), DEFAULT_DEADLINE_MS),
         Err(EngineError::Poisoned)
     );
-    assert_eq!(sandbox.manifest(), Err(EngineError::Poisoned));
+    assert_eq!(
+        sandbox.run("require_helper", &json!({}), DEFAULT_DEADLINE_MS),
+        Err(EngineError::Poisoned)
+    );
 }
 
 #[test]
