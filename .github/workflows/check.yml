@@ -443,13 +443,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      PRIMARY_MODEL: opencode-go/hy4-flash-free
-      REVIEW_FALLBACK_MODEL: opencode/deepseek-v4.1-flash-free
+      PRIMARY_MODEL: opencode-go/deepseek-v4.1-flash
+      REVIEW_FALLBACK_MODEL: opencode-go/beam-free
       REVIEW_TIMEOUT_SEC: 420
       # Nobody answers prompts in CI, so nothing may ask. The reviewer only
       # reads files in the checkout: no shell, no edits, no web.
       OPENCODE_CONFIG_CONTENT: >-
-        {"small_model":"opencode-go/hy4-flash-free",
+        {"small_model":"opencode-go/deepseek-v4.1-flash",
         "agents":{"build":{"steps":150}},
         "permission":{"read":"allow","bash":"deny","edit":"deny",
         "external_directory":"deny","webfetch":"deny","websearch":"deny",
