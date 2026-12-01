@@ -203,13 +203,13 @@ fn a_hook_can_replace_a_payload_with_scalar_or_null_host_context() {
     let scratch = Scratch::new();
     scratch.write(
         "plugin.luau",
-        r#"
+        r"
         return {
             replace = function(payload, ctx)
                 return ctx.rewrite(ctx.host)
             end,
         }
-        "#,
+        ",
     );
     let sandbox = Sandbox::new(
         scratch.path(),
@@ -238,13 +238,13 @@ fn a_non_object_host_context_is_only_exposed_as_ctx_host() {
     let scratch = Scratch::new();
     scratch.write(
         "plugin.luau",
-        r#"
+        r"
         return {
             inspect = function(payload, ctx)
                 return ctx.rewrite({ host = ctx.host, leaked = ctx[1] })
             end,
         }
-        "#,
+        ",
     );
     let sandbox = Sandbox::new(
         scratch.path(),
@@ -275,14 +275,14 @@ fn a_grouped_capability_is_reachable_by_a_computed_key() {
     let scratch = Scratch::new();
     scratch.write(
         "plugin.luau",
-        r#"
+        r"
         return {
             tools = {},
             inspect = function(payload, ctx)
                 return ctx.rewrite(ctx['con' .. 'trol'].call('navigate', { who = 'x' }))
             end,
         }
-        "#,
+        ",
     );
     let mut capabilities = Capabilities::default();
     capabilities.insert_group("control", "call", |args| Ok(json!({ "ok": args })));
@@ -302,7 +302,7 @@ fn a_group_keeps_each_method_separate() {
     let scratch = Scratch::new();
     scratch.write(
         "plugin.luau",
-        r#"
+        r"
         return {
             tools = {},
             inspect = function(payload, ctx)
@@ -312,7 +312,7 @@ fn a_group_keeps_each_method_separate() {
                 })
             end,
         }
-        "#,
+        ",
     );
     let mut capabilities = Capabilities::default();
     capabilities.insert_group("ops", "first", |args| Ok(json!({ "first": args })));
@@ -336,14 +336,14 @@ fn a_grouped_capability_error_names_group_and_method() {
     let scratch = Scratch::new();
     scratch.write(
         "plugin.luau",
-        r#"
+        r"
         return {
             tools = {},
             inspect = function(payload, ctx)
                 return ctx.control.call('navigate')
             end,
         }
-        "#,
+        ",
     );
     let mut capabilities = Capabilities::default();
     capabilities.insert_group("control", "call", |_| Err("denied".into()));
@@ -362,7 +362,7 @@ fn a_grouped_capability_error_names_group_and_method() {
 #[test]
 fn reserved_and_conflicting_group_names_are_refused() {
     let scratch = Scratch::new();
-    scratch.write("plugin.luau", r#"return {}"#);
+    scratch.write("plugin.luau", r"return {}");
 
     let mut reserved = Capabilities::default();
     reserved.insert_group("allow", "call", |_| Ok(Value::Null));
@@ -608,13 +608,13 @@ fn ctx_deny_refuses_a_non_string_reason() {
     let scratch = Scratch::new();
     scratch.write(
         "plugin.luau",
-        r#"
+        r"
         return {
             toolBefore = function(payload, ctx)
                 return ctx.deny(42)
             end,
         }
-        "#,
+        ",
     );
     let sandbox = Sandbox::new(
         scratch.path(),
@@ -777,7 +777,7 @@ return {
 #[test]
 fn sandbox_rejects_a_reserved_capability_name() {
     let scratch = Scratch::new();
-    scratch.write("plugin.luau", r#"return {}"#);
+    scratch.write("plugin.luau", r"return {}");
     let mut capabilities = Capabilities::default();
     capabilities.insert("allow", Ok);
 
@@ -792,7 +792,7 @@ fn sandbox_rejects_a_reserved_capability_name() {
 #[test]
 fn sandbox_rejects_reserved_verdict_capability_names() {
     let scratch = Scratch::new();
-    scratch.write("plugin.luau", r#"return {}"#);
+    scratch.write("plugin.luau", r"return {}");
 
     for name in ["annotate", "drop"] {
         let mut capabilities = Capabilities::default();
@@ -1190,13 +1190,13 @@ fn a_runnable_returns_json_without_a_content_envelope() {
     let scratch = Scratch::new();
     scratch.write(
         "plugin.luau",
-        r#"
+        r"
         return {
             tools = {
                 double = { run = function(input) return input * 2 end },
             },
         }
-        "#,
+        ",
     );
     let sandbox = Sandbox::new(
         scratch.path(),

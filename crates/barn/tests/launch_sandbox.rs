@@ -288,8 +288,9 @@ impl Launch {
         }
     }
 
-    /// Live stalls for this scratch plugin, read from the argv barn-exec
-    /// passed to the project stall. The run dir holds no pid file and barn keeps its
+    /// Live stalls for this scratch plugin: processes whose own executable is
+    /// the project stall and whose argv names this plugin, not barn's argv
+    /// that names the stall as its program. The run dir holds no pid file and barn keeps its
     /// supervisor state private, so this unique folder is the observable
     /// handle. Zombies have already exited and are not live processes.
     fn stall_pids(&self) -> Vec<u32> {
@@ -314,7 +315,8 @@ impl Launch {
                 if state.starts_with('Z') {
                     return None;
                 }
-                if command.contains("project-stall") && command.contains(plugin) {
+                let (program, rest) = command.split_once(' ').unwrap_or((command.as_str(), ""));
+                if program.ends_with("/project-stall") && rest.contains(plugin) {
                     Some(pid)
                 } else {
                     None
